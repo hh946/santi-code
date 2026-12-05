@@ -1,0 +1,1736 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>黑暗森林 · 3D 全片 v25</title>
+<style>
+  html, body { margin: 0; background: #000; height: 100%; overflow: hidden; }
+  #out { display: block; width: 100vw; height: 56.25vw; max-height: 100vh; max-width: 177.78vh; margin: auto; position: absolute; inset: 0; cursor: pointer; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; height: 6px; background: #222; cursor: pointer; }
+  #bar i { display: block; height: 100%; width: 0; background: #f4986a; }
+  #tip { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); color: #777; font: 13px sans-serif; }
+</style>
+</head>
+<body>
+<canvas id="out" width="1920" height="1080"></canvas>
+<div id="bar"><i></i></div>
+<div id="tip">点画面：带声音播放 / 暂停　·　点底部进度条：跳转</div>
+<audio id="snd" src="audio/黑暗森林_3D全片_v25音效.wav" preload="auto"></audio>
+<script src="../lib/three.min.js"></script>
+<script src="黑暗森林_3D全片_v25_数据.js"></script>
+<script src="黑暗森林_星空贴图_v9.js"></script>
+<script>
+// v14：A 先发现 B（猛停、抬头、眼里一闪，镜头顺着他举起的枪摇过去，雾里 B 的眼睛反光），飞快举枪；小孩藏在远处草丛里；
+// B 掏出吃的直接送到嘴边、低手把吃的抛给小孩（不再像招手）；两条路上 B 快步走过，不挡灵草；后拉途中经过一片大战场；
+// 人物：四肢有粗细、胯部和收腰的上身、脚踝会放平脚掌、双手真的握在枪上（端枪时侧身）、走路重心左右移、头保持稳定。
+// v13：猎人按体型化成不同尺度的天体（行星系统、星系、涡旋、星系群、星云、星河、星系团、超星系团），全用粒子画出形状；
+// 化开时人群上下方、四周的空间里一层层显出别的天体，离得越远尺度越大，还有单独的星球飞过。
+// 黑暗森林 · 3D 全片 v25：学《Inside》——世界是真 3D，镜头多数从侧面看，人物是最黑的剪影、身后的雾比人亮；火光枪火是真光源。
+// 关键时刻换过肩 / 主观镜头。火光先从石头后透出来；B 掏出尸体身上的吃的吃下去，一圈金光变强；小孩在 B 正前方露头、举手站起；灵草在小孩脚边长出来。
+// v10：人化成的星系整团像发面一样慢慢胀开；战争先密后疏、中间长时间安静；攻击逐级变猛（光矛、画外看不见的射手、最后的光粒）；小孩长得比 B 高得多。
+// v9：镜头基本水平地往后拉，人化成的星系各自飘开；星系星云改成照真实照片做的贴图；后拉途中镜头旁陆续进画已成形的星团/星云/星系，几团被击中在镜头前炸散。
+// v8：小孩开枪照亮森林后，镜头一路往后拉到片尾。树隐去；活着的人亮起来、扭着碎成光点（途中还在互射，被打中的当场炸散），旋成星系散开到太空；
+// 整片太空（远处星系、星云、银河、星座）慢慢显出来。一颗恒星从镜头旁经过后进画，向外广播波纹和"有人吗？"，被光粒打灭；画面自己暗下去，出片名。
+// render(t) 是成片时间 t 的纯函数（先换算成故事时间，见数据里的 SKIPS），DUR 为成片总时长；走位、台词、连锁、恒星系、星系在 黑暗森林_3D全片_v25_数据.js。
+const D = DF25, { T, clamp, lerp, kfl } = D, SDUR = D.DUR, DUR = D.OUT_DUR;   // SDUR 故事时长；DUR 成片时长（跳过两段后）
+const W = 1920, H = 1080;
+const sstep = (a, b, t) => { const k = clamp((t - a) / (b - a), 0, 1); return k * k * (3 - 2 * k); };
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let x = Math.imul(seed ^ seed >>> 15, 1 | seed); x = x + Math.imul(x ^ x >>> 7, 61 | x) ^ x; return ((x ^ x >>> 14) >>> 0) / 4294967296; }; }
+// 平滑关键帧（动作、朝向用）
+function kfs(keys, t) {
+  if (t <= keys[0][0]) return keys[0][1];
+  for (let i = 1; i < keys.length; i++) { const [t1, v1] = keys[i]; if (t < t1) { const [t0, v0] = keys[i - 1]; return lerp(v0, v1, sstep(t0, t1, t)); } }
+  return keys[keys.length - 1][1];
+}
+const moving = (keys, t) => Math.abs(kfl(keys, t + 0.03) - kfl(keys, t - 0.03)) > 0.02;
+const SANS = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+
+// ---------- 渲染器、雾、灯 ----------
+const gl = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+gl.setPixelRatio(1); gl.setSize(W, H, false);
+gl.toneMapping = THREE.ACESFilmicToneMapping; gl.toneMappingExposure = 1.15;
+gl.outputColorSpace = THREE.SRGBColorSpace;
+gl.shadowMap.enabled = true; gl.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+const FOG = new THREE.Color(0x2a3b5c), FOG_LIT = new THREE.Color(0x6a80a8), SPACE = new THREE.Color(0x010206);
+scene.background = FOG.clone(); scene.fog = new THREE.FogExp2(FOG.clone(), 0.045);
+const camera = new THREE.PerspectiveCamera(40, W / H, 0.05, 3000);
+const hemi = new THREE.HemisphereLight(0x2a3d63, 0x060708, 0.55); scene.add(hemi);
+const moon = new THREE.DirectionalLight(0x8fa9dc, 1.1);
+moon.position.set(-90, 45, -25); moon.target.position.set(0, 0, -18);
+moon.castShadow = true; moon.shadow.mapSize.set(2048, 2048);
+Object.assign(moon.shadow.camera, { left: -55, right: 55, top: 55, bottom: -55, near: 10, far: 260 }); moon.shadow.bias = -0.0008;
+scene.add(moon, moon.target);
+function pointLight(color, shadow) {
+  const l = new THREE.PointLight(color, 0, 0, 2);
+  if (shadow) { l.castShadow = true; l.shadow.mapSize.set(1024, 1024); l.shadow.camera.near = 0.1; l.shadow.camera.far = 60; l.shadow.bias = -0.003; }
+  scene.add(l); return l;
+}
+const torchLight = pointLight(0xff8a3c, true);
+const flashLight = pointLight(0xffe6c4, true);    // 所有枪火共用一盏：照亮树干、投出影子
+const cyanLight = pointLight(0x7fe8ff, false);    // 果实 / 小孩身上的冷光
+
+// 边缘轮廓光：随视角变亮的一圈光，加在雾之前（远处会被雾吃掉）；强度可逐帧调
+function rimify(mat, color, k, pow) {
+  mat.userData.rim = { value: new THREE.Color(color) }; mat.userData.rimK = { value: k };
+  mat.onBeforeCompile = sh => {
+    sh.uniforms.uRim = mat.userData.rim; sh.uniforms.uRimK = mat.userData.rimK;
+    const at = mat.userData.rimAfterFog ? '#include <fog_fragment>' : '#include <tonemapping_fragment>';   // 猎人：轮廓光加在雾之后，远处也透得出来
+    sh.fragmentShader = 'uniform vec3 uRim; uniform float uRimK;\n' + sh.fragmentShader.replace(at,
+      (mat.userData.rimAfterFog ? at + '\n' : '') + `{ vec3 vd = normalize(vViewPosition); float r = 1.0 - abs(dot(normalize(normal), vd)); gl_FragColor.rgb += uRim * uRimK * pow(r, ${pow.toFixed(1)}); }` + (mat.userData.rimAfterFog ? '' : '\n' + at));
+  };
+  return mat;
+}
+// 结尾要淡出的材质一开始就设成透明（opacity=1），避免中途切换重编译
+const FADE = [];
+function fading(m) { m.transparent = true; FADE.push(m); return m; }
+
+// ---------- 地面、树、灌木 ----------
+const groundMat = fading(new THREE.MeshStandardMaterial({ color: 0x0d0f12, roughness: 1, vertexColors: true }));
+// 脚下这片是平地，往外是连绵起伏的山（高度函数在数据文件里，远处的人也站在上面）
+const groundGeo = new THREE.PlaneGeometry(2600, 2600, 260, 260); groundGeo.rotateX(-Math.PI / 2); groundGeo.translate(D.CENTER[0], 0, D.CENTER[2]);
+{ const p = groundGeo.attributes.position, col = new Float32Array(p.count * 3);
+  for (let i = 0; i < p.count; i++) { const h = D.hgt(p.getX(i), p.getZ(i)); p.setY(i, h); const k = 1 + Math.min(1.6, h / 30); col[i * 3] = 0.85 * k; col[i * 3 + 1] = 0.95 * k; col[i * 3 + 2] = 1.15 * k; }
+  groundGeo.setAttribute('color', new THREE.BufferAttribute(col, 3)); groundGeo.computeVertexNormals(); }
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.receiveShadow = true; scene.add(ground);
+const R = rng(20261023);
+const TP = D.TORCH_POS, STOP_Z = -4.14;
+const A_FACE = Math.atan2(-TP[0], -(TP[2] - STOP_Z));      // 第一幕 A 转身朝向火把（面朝 -z 时 yaw=0）
+function distToSeg(px, pz, ax, az, bx, bz) { const dx = bx - ax, dz = bz - az, k = clamp(((px - ax) * dx + (pz - az) * dz) / (dx * dx + dz * dz), 0, 1); return Math.hypot(px - ax - dx * k, pz - az - dz * k); }
+function freeSpot(x, z, pad) {
+  // 第一幕：小路、侧面机位、绕到肩后、看向火把的视线
+  if (x > -1.5 - pad && x < 8 + pad && z > -9 && z < 5) return false;
+  if (Math.hypot(x, z - STOP_Z) < 3.2 + pad) return false;
+  if (distToSeg(x, z, 0, STOP_Z, TP[0], TP[2]) < 1.0 + pad) return false;
+  if (distToSeg(x, z, 5.0, STOP_Z - 0.8, TP[0], TP[2]) < 0.8 + pad) return false;
+  if (Math.hypot(x - TP[0], z - TP[2]) < 2.2 + pad) return false;
+  if (Math.hypot(x - D.ROCK[0], z - D.ROCK[2]) < 2.6 + pad) return false;                    // 大石头和举火把的人绕出来的路
+  for (let i = 1; i < D.TM_X.length; i++) if (distToSeg(x, z, D.TM_X[i - 1][1], D.TM_Z[i - 1][1], D.TM_X[i][1], D.TM_Z[i][1]) < 1.0 + pad) return false;
+  if (distToSeg(x, z, 0, STOP_Z, D.SNIPER_POS[0], D.SNIPER_POS[2]) < 0.6 + pad) return false;
+  // 对峙的空地、两条路、对决、侧面机位一侧（+x）留空，揭示镜头才看得进森林
+  if (x > -5.2 - pad && x < 30 && z > -40 && z < -9) return false;
+  if (x > 3 && x < 34 && z > -52 && z < -8) return false;
+  if (distToSeg(x, z, D.BUSH_KID[0], D.BUSH_KID[2], D.B_LOOT[0], D.B_LOOT[1]) < 1.4 + pad || distToSeg(x, z, D.BUSH_KID[0], D.BUSH_KID[2], 4.8, -14.2) < 1.2 + pad) return false;   // 小孩的草丛和 B、贴地机位之间不挡
+  for (const h of D.HUNTERS) if (Math.hypot(x - h.x, z - h.z) < 1.3 + pad) return false;
+  return true;
+}
+const trunkGeo = new THREE.CylinderGeometry(0.15, 0.3, 26, 8, 10, true);
+{ const p = trunkGeo.attributes.position; for (let i = 0; i < p.count; i++) { const y = p.getY(i); p.setX(i, p.getX(i) + Math.sin(y * 0.4) * 0.05); p.setZ(i, p.getZ(i) + Math.cos(y * 0.33) * 0.05); } trunkGeo.translate(0, 13, 0); trunkGeo.computeVertexNormals(); }
+const barkMat = fading(rimify(new THREE.MeshStandardMaterial({ color: 0x15171b, roughness: 0.95 }), 0x5e78a8, 0.22, 3.0));
+const TREES = [{ x: 4.6, z: 2.2, s: 1.3, ry: 0, lean: 0 }, { x: 4.4, z: -10.5, s: 1.5, ry: 1, lean: 0.02 }];
+for (let tries = 0; TREES.length < 700 && tries < 40000; tries++) {
+  const x = -70 + R() * 110, z = 20 - R() * 140;
+  if (!freeSpot(x, z, 0) || TREES.some(t => Math.hypot(t.x - x, t.z - z) < 1.7)) continue;
+  TREES.push({ x, z, s: 0.75 + R() * 0.7, ry: R() * 6.28, lean: (R() - 0.5) * 0.06 });
+}
+const trunks = new THREE.InstancedMesh(trunkGeo, barkMat, TREES.length);
+const branchGeo = new THREE.CylinderGeometry(0.03, 0.07, 3.2, 5); branchGeo.translate(0, 1.6, 0);
+const branches = new THREE.InstancedMesh(branchGeo, barkMat, TREES.length * 3);
+{
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
+  TREES.forEach((t, i) => {
+    q.setFromEuler(e.set(t.lean, t.ry, t.lean * 0.5)); m.compose(V(t.x, 0, t.z), q, V(t.s, 1, t.s)); trunks.setMatrixAt(i, m);
+    for (let j = 0; j < 3; j++) { q.setFromEuler(e.set(0.9 + R() * 0.5, R() * 6.28, 0, 'YXZ')); m.compose(V(t.x, 3 + R() * 12, t.z), q, V(1, 0.6 + R() * 0.8, 1)); branches.setMatrixAt(i * 3 + j, m); }
+  });
+}
+for (const im of [trunks, branches]) { im.castShadow = im.receiveShadow = true; scene.add(im); }
+// 树冠：几团压扁的叶簇。镜头升起穿过时渐隐（按抖动丢像素，不用排序）：离镜头近的先消失，整体再随高度淡掉
+const canMat = new THREE.MeshStandardMaterial({ color: 0x0e1211, roughness: 1, flatShading: true });
+canMat.userData.k = { value: 1 }; canMat.userData.rim = { value: new THREE.Color(0x4a6080) };
+canMat.onBeforeCompile = sh => {
+  sh.uniforms.uCanK = canMat.userData.k; sh.uniforms.uRim = canMat.userData.rim;
+  sh.fragmentShader = 'uniform float uCanK; uniform vec3 uRim;\n' + sh.fragmentShader
+    .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+      { float dd = length(vViewPosition); float a = uCanK * smoothstep(4.0, 12.0, dd);
+        float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); if (n >= a) discard; }`)
+    .replace('#include <tonemapping_fragment>', `{ vec3 vd = normalize(vViewPosition); float r = 1.0 - abs(dot(normalize(normal), vd)); gl_FragColor.rgb += uRim * 0.15 * pow(r, 3.0); }
+#include <tonemapping_fragment>`);
+};
+canMat.customProgramCacheKey = () => 'canopy';
+const CAN = [];
+for (const t of TREES) { CAN.push({ x: t.x, y: 24.6, z: t.z, sx: 2.0 + R() * 0.8, sy: 1.2 + R() * 0.5, ry: R() * 6.28 }); const n = 3 + Math.floor(R() * 3); for (let j = 0; j < n; j++) { const a = R() * 6.28, r = 0.4 + R() * 1.6; CAN.push({ x: t.x + Math.cos(a) * r, y: 13 + R() * 11, z: t.z + Math.sin(a) * r, sx: 1.6 + R() * 1.6, sy: 0.9 + R() * 0.9, ry: R() * 6.28 }); } }
+const canopy = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 1), canMat, CAN.length);
+{ const m = new THREE.Matrix4(), q = new THREE.Quaternion(); CAN.forEach((c, i) => { q.setFromAxisAngle(V(0, 1, 0), c.ry); m.compose(V(c.x, c.y, c.z), q, V(c.sx, c.sy, c.sx * (0.8 + 0.3 * Math.sin(i)))); canopy.setMatrixAt(i, m); }); }
+canopy.receiveShadow = true; scene.add(canopy);
+const bushGeo = new THREE.IcosahedronGeometry(1, 1);
+const bushMat = fading(rimify(new THREE.MeshStandardMaterial({ color: 0x0f1210, roughness: 1, flatShading: true }), 0x4a6080, 0.15, 3.0));
+const BUSH = [];
+for (let tries = 0; BUSH.length < 380 && tries < 10000; tries++) { const x = -60 + R() * 95, z = 14 - R() * 120; if (freeSpot(x, z, 0.4)) BUSH.push({ x, z, sx: 0.4 + R() * 0.9, sy: 0.25 + R() * 0.35, sz: 0.4 + R() * 0.9, ry: R() * 6.28 }); }
+// 两条路之间的一排矮灌木（灵草长出来的那一段留空，侧面镜头看得见）
+for (let z = -22.5; z > -36; z -= 1.1 + R() * 0.5) if (z > -28.6 || z < -32.4) BUSH.push({ x: -1.7 + (R() - 0.5) * 0.4, z, sx: 0.55 + R() * 0.3, sy: 0.38 + R() * 0.12, sz: 0.6 + R() * 0.3, ry: R() * 6.28 });
+const bushes = new THREE.InstancedMesh(bushGeo, bushMat, BUSH.length);
+{ const m = new THREE.Matrix4(), q = new THREE.Quaternion(); BUSH.forEach((b, i) => { q.setFromAxisAngle(V(0, 1, 0), b.ry); m.compose(V(b.x, b.sy * 0.5, b.z), q, V(b.sx, b.sy, b.sz)); bushes.setMatrixAt(i, m); }); }
+bushes.castShadow = bushes.receiveShadow = true; scene.add(bushes);
+// 小孩躲的那丛（单独一个，会抖）
+const kidBush = new THREE.Mesh(bushGeo, bushMat); kidBush.scale.set(0.95, 0.58, 0.9); kidBush.position.set(D.BUSH_KID[0], 0.29, D.BUSH_KID[2]); kidBush.castShadow = kidBush.receiveShadow = true; scene.add(kidBush);
+// 举火把的人藏身的大石头：火先从它后面透出来
+const rockGeo = new THREE.DodecahedronGeometry(1, 1);
+{ const p = rockGeo.attributes.position, Rr = rng(9); for (let i = 0; i < p.count; i++) { const k = 0.85 + 0.25 * Math.sin(p.getX(i) * 3.1 + p.getY(i) * 2.3) * Math.cos(p.getZ(i) * 2.7); p.setXYZ(i, p.getX(i) * k, p.getY(i) * k, p.getZ(i) * k); } rockGeo.computeVertexNormals(); }
+const rock = new THREE.Mesh(rockGeo, bushMat); rock.scale.set(1.55, 1.45, 1.35); rock.position.set(D.ROCK[0], 1.05, D.ROCK[2]); rock.rotation.y = 0.6; rock.castShadow = rock.receiveShadow = true; scene.add(rock);
+
+// ---------- 光柱（加色、很淡） ----------
+const beamMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+  uniforms: { uK: { value: 0.05 } },
+  vertexShader: 'varying vec3 vN; varying vec3 vV; varying float vY; varying float vD; void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vN = normalize(normalMatrix*normal); vV = normalize(-mv.xyz); vY = uv.y; vD = -mv.z; gl_Position = projectionMatrix*mv; }',
+  fragmentShader: 'uniform float uK; varying vec3 vN; varying vec3 vV; varying float vY; varying float vD; void main(){ float c = pow(abs(dot(vN,vV)), 3.0); float f = smoothstep(0.0,0.35,vY)*smoothstep(1.0,0.6,vY); gl_FragColor = vec4(vec3(0.55,0.68,0.95)*c*f*uK*exp(-vD*0.02), 1.0); }',
+});
+{
+  const dir = V(0, 0, -18).sub(V(-90, 45, -25)).normalize();
+  for (const [x, z, r] of [[-3, -8, 0.9], [-6, -16, 1.3], [-9, -24, 1.1], [-4, -33, 0.8], [-14, -12, 1.4], [-8, -40, 1.0], [-12, -28, 1.2]]) {
+    const b = new THREE.Mesh(new THREE.CylinderGeometry(r, r * 1.6, 34, 16, 1, true), beamMat);
+    b.position.set(x, 12, z); b.quaternion.setFromUnitVectors(V(0, -1, 0), dir); scene.add(b);
+  }
+}
+
+// ---------- 点精灵（浮尘、恒星、行星、光尘、爆炸共用）：每个点有自己的大小和颜色，加色混合 ----------
+const ptsMat = (fog) => new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
+  uniforms: { uScale: { value: H * 0.5 } },
+  vertexShader: 'uniform float uScale; attribute float aSize; attribute vec3 aColor; varying vec3 vC; void main(){ vec4 mv = modelViewMatrix*vec4(position,1.0); vC = aColor; gl_PointSize = aSize * uScale / max(0.1, -mv.z); gl_Position = projectionMatrix*mv; }',
+  fragmentShader: 'varying vec3 vC; void main(){ vec2 p = gl_PointCoord*2.0-1.0; float d = dot(p,p); if (d>1.0) discard; float a = exp(-d*4.0) + 0.4*exp(-d*30.0); gl_FragColor = vec4(vC*a, 1.0); }',
+});
+function makePoints(n) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  g.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(n), 1));
+  g.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  const p = new THREE.Points(g, ptsMat()); p.frustumCulled = false; scene.add(p);
+  return { p, pos: g.attributes.position.array, size: g.attributes.aSize.array, col: g.attributes.aColor.array, n, g };
+}
+function ptsDirty(P) { P.g.attributes.position.needsUpdate = P.g.attributes.aSize.needsUpdate = P.g.attributes.aColor.needsUpdate = true; }
+
+// 浮尘：跟着镜头附近
+const DUST = makePoints(2400), dustBase = [];
+for (let i = 0; i < DUST.n; i++) dustBase.push([(R() - 0.5) * 14, R() * 5, (R() - 0.5) * 14, R() * 100]);
+
+// ---------- 剪影人物：几何体拼成（长外套、帽子、背包），关节由代码驱动；面朝 -z，脚底为原点 ----------
+const gunMat = fading(rimify(new THREE.MeshStandardMaterial({ color: 0x060708, roughness: 0.6, metalness: 0.2 }), 0x8fb0e0, 0.12, 4.0));
+function charMat(rim, k) { return fading(rimify(new THREE.MeshStandardMaterial({ color: 0x040405, roughness: 0.95 }), rim, k, 5.0)); }
+const matA = charMat(0xd8b080, 0.12), matB = charMat(0x9db6e6, 0.12), matKid = charMat(0x9db6e6, 0.1), matTM = charMat(0xffb070, 0.1), matH = charMat(0x9db6e6, 0.1), matHd = charMat(0x9db6e6, 0.1);
+matH.userData.rimAfterFog = matHd.userData.rimAfterFog = true;   // matHd：连锁里死掉的猎人，不会化成星系
+// 四肢有粗细：上粗下细（tap = 末端粗细比例），再鼓一点肌肉（bulge，鼓在 bp 处）
+function limb(r, len, mat, cast, tap, bulge, bp) {
+  const g = new THREE.CapsuleGeometry(r, len, 6, 16); g.translate(0, -(len / 2 + r), 0);
+  const P = g.attributes.position, H = len + 2 * r;
+  for (let i = 0; i < P.count; i++) { const k = clamp(-P.getY(i) / H, 0, 1), sc = lerp(1, tap || 1, k) * (1 + (bulge || 0) * Math.exp(-((k - (bp || 0.3)) ** 2) / 0.03)); P.setX(i, P.getX(i) * sc); P.setZ(i, P.getZ(i) * sc); }
+  g.computeVertexNormals(); const m = new THREE.Mesh(g, mat); m.castShadow = cast; return m;
+}
+function mesh(geo, mat, cast) { const m = new THREE.Mesh(geo, mat); m.castShadow = cast; return m; }
+function makeHuman(o) {
+  const mat = o.mat, cast = o.cast !== false, kid = !!o.kid;
+  const h = { o, root: new THREE.Group(), hips: new THREE.Group(), torso: new THREE.Group(), head: new THREE.Group() };
+  h.root.add(h.hips); h.hips.position.y = 0.95; h.hips.add(h.torso);
+  const chestG = new THREE.CapsuleGeometry(kid ? 0.13 : 0.14, kid ? 0.3 : 0.4, 8, 20); chestG.translate(0, kid ? 0.3 : 0.36, 0); chestG.scale(1.25, 1, 0.7);
+  { const P = chestG.attributes.position, y0 = kid ? 0.04 : 0.02, y1 = kid ? 0.6 : 0.72;   // 收腰、宽肩、胸口微微挺出
+    for (let i = 0; i < P.count; i++) { const k = clamp((P.getY(i) - y0) / (y1 - y0), 0, 1), w = lerp(0.82, 1.12, Math.pow(k, 1.3)) - 0.06 * Math.exp(-((k - 0.3) ** 2) / 0.02); P.setX(i, P.getX(i) * w); P.setZ(i, P.getZ(i) * (P.getZ(i) < 0 ? lerp(0.95, 1.12, Math.sin(Math.PI * k)) : 1)); }
+    chestG.computeVertexNormals(); }
+  h.torso.add(mesh(chestG, mat, cast));
+  const pelvis = mesh(new THREE.SphereGeometry(kid ? 0.13 : 0.15, 18, 12), mat, cast); pelvis.scale.set(1.12, 0.78, 0.8); pelvis.position.y = 0.0; h.hips.add(pelvis);   // 胯：大腿和上身之间不再是空的关节
+  const neck = mesh(new THREE.CylinderGeometry(0.045, 0.055, 0.12, 8), mat, cast); neck.position.y = kid ? 0.6 : 0.7; h.torso.add(neck);
+  h.torso.add(h.head); h.head.position.y = kid ? 0.62 : 0.72;
+  const hr = kid ? 0.13 : 0.1;
+  const head = mesh(new THREE.SphereGeometry(hr, 28, 20), mat, cast); head.scale.set(0.92, 1.1, 0.98); head.position.y = hr + 0.01; h.head.add(head);
+  const nose = mesh(new THREE.ConeGeometry(0.022, 0.06, 6), mat, false); nose.rotation.x = -Math.PI / 2; nose.position.set(0, hr * 0.95, -hr * 0.95); h.head.add(nose);   // 侧面看得出朝向
+  if (o.hat === 'brim') {
+    const brim = mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.014, 20), mat, cast); brim.position.y = 0.185;
+    const crown = mesh(new THREE.CylinderGeometry(0.085, 0.1, 0.11, 16), mat, cast); crown.position.y = 0.24; h.head.add(brim, crown);
+  } else if (o.hat === 'cap') {
+    const cap = mesh(new THREE.SphereGeometry(0.108, 16, 8, 0, 6.29, 0, 1.7), mat, cast); cap.position.y = 0.13;
+    const bill = mesh(new THREE.BoxGeometry(0.14, 0.012, 0.1), mat, cast); bill.position.set(0, 0.15, -0.12); h.head.add(cap, bill);
+  } else if (o.hat === 'hood') {
+    const hood = mesh(new THREE.SphereGeometry(hr * 1.22, 16, 12), mat, cast); hood.position.set(0, hr + 0.02, 0.03); h.head.add(hood);
+  }
+  if (o.coat) {   // 长外套：盖住大腿，剪影更像人
+    // 上半截围在胯上；下摆分成两片，各自跟着大腿走（蹲下、迈步时衣摆随腿折、分开，不再是一个硬筒子）
+    const coat = mesh(new THREE.CylinderGeometry(0.165, 0.2, 0.26, 16), mat, cast); coat.scale.z = 0.8; coat.position.y = -0.06; h.hips.add(coat); h.coat = coat;
+    h.tails = [];
+  }
+  h.arms = [-1, 1].map(side => {
+    const sh = new THREE.Group(); sh.position.set((kid ? 0.17 : 0.2) * side, kid ? 0.5 : 0.62, 0); h.torso.add(sh); sh.add(limb(0.052, kid ? 0.2 : 0.26, mat, cast, 0.78, 0.12, 0.3));
+    sh.add(mesh(new THREE.SphereGeometry(kid ? 0.06 : 0.068, 16, 12), mat, cast));   // 肩头：胳膊和身子接得圆一点，不像木偶
+    const el = new THREE.Group(); el.position.y = kid ? -0.29 : -0.35; sh.add(el); el.add(limb(0.042, kid ? 0.18 : 0.24, mat, cast, 0.68, 0.1, 0.25));
+    const hand = new THREE.Group(); hand.position.y = kid ? -0.27 : -0.34; el.add(hand); const hm = mesh(new THREE.SphereGeometry(0.048, 16, 12), mat, cast); hm.scale.set(0.75, 1.3, 0.6); hm.position.y = -0.03; hand.add(hm);   // 手掌：扁长一点
+    const th = mesh(new THREE.CapsuleGeometry(0.014, 0.035, 4, 8), mat, false); th.position.set(-0.025 * side, -0.02, -0.025); th.rotation.set(0.6, 0, 0.5 * side); hand.add(th);   // 大拇指
+    return { sh, el, hand, side };
+  });
+  h.legs = [-1, 1].map(side => {
+    const hp = new THREE.Group(); hp.position.set(0.1 * side, 0, 0); h.hips.add(hp); hp.add(limb(0.078, kid ? 0.26 : 0.34, mat, cast, 0.7, 0.06, 0.2));
+    const kn = new THREE.Group(); kn.position.y = kid ? -0.4 : -0.48; hp.add(kn); kn.add(limb(0.056, kid ? 0.28 : 0.34, mat, cast, 0.66, 0.16, 0.22));   // 小腿肚
+    const an = new THREE.Group(); an.position.y = kid ? -0.41 : -0.47; kn.add(an);   // 脚踝：脚掌能放平、蹬地
+    const fg = new THREE.CapsuleGeometry(0.05, 0.15, 6, 12); fg.rotateX(Math.PI / 2); fg.scale(1.05, 0.8, 1);   // 靴子：圆头
+    const foot = mesh(fg, mat, cast); foot.position.set(0, -0.01, -0.06); an.add(foot);
+    if (o.coat) { const tg = new THREE.CylinderGeometry(0.115, 0.145, 0.5, 14, 1, false); tg.scale(1, 1, 0.92); const tl = mesh(tg, mat, cast); tl.position.set(0.012 * side, -0.27, 0.01); hp.add(tl); }   // 衣摆
+    return { hp, kn, an, side };
+  });
+  if (kid) { h.hips.position.y = 0.8; }
+  const rifle = () => {
+    const g = new THREE.Group();
+    const barrel = mesh(new THREE.BoxGeometry(0.04, 0.055, 1.02), gunMat, cast); barrel.position.z = -0.33;
+    const stock = mesh(new THREE.BoxGeometry(0.055, 0.12, 0.32), gunMat, cast); stock.position.set(0, -0.03, 0.18);
+    const muzzle = new THREE.Group(); muzzle.position.z = -0.85;
+    g.add(barrel, stock, muzzle); g.muzzle = muzzle; return g;
+  };
+  if (o.rifle) { h.rifle = rifle(); h.rifle.position.set(0.15, 0.5, -0.12); h.torso.add(h.rifle); }
+  if (o.slung) { h.slung = rifle(); h.slung.position.set(0.05, 0.38, 0.17); h.slung.rotation.set(0, 0, 0.9); h.slung.rotation.order = 'ZYX'; h.slung.rotateY(Math.PI / 2); h.torso.add(h.slung); }
+  if (o.pack) { h.pack = mesh(new THREE.BoxGeometry(0.3, 0.38, 0.17), mat, cast); h.pack.position.set(0, 0.42, 0.17); h.torso.add(h.pack); }
+  if (o.pack2) { h.pack2 = mesh(new THREE.BoxGeometry(0.3, 0.38, 0.17), mat, cast); h.pack2.position.set(0, 0.42, 0.17); h.torso.add(h.pack2); }
+  if (o.torch) {
+    const stick = mesh(new THREE.CylinderGeometry(0.02, 0.025, 0.55, 6), gunMat, false); stick.position.y = -0.2; h.arms[1].hand.add(stick);
+    h.torchTip = new THREE.Group(); h.torchTip.position.y = -0.48; h.arms[1].hand.add(h.torchTip);
+  }
+  if (o.beam) {   // 小孩吃果实后凝出的武器：脉冲枪——暗色枪身 + 一条发光能量槽 + 枪管上三圈线圈 + 枪口发射环；每个零件记下它在枪上的前后位置 z，凝出来时从枪托往枪口一节节出现
+    h.beamG = new THREE.Group(); h.beamG.position.set(0.15, 0.5, -0.12); h.torso.add(h.beamG);
+    h.gunParts = [];
+    const part = (geo, col, glow, x, y, z, rx) => { const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: col, transparent: true, fog: !glow, blending: glow ? THREE.AdditiveBlending : THREE.NormalBlending, depthWrite: !glow }));
+      m.position.set(x, y, z); if (rx) m.rotation.x = rx; h.beamG.add(m); h.gunParts.push({ m, z, glow }); return m; };
+    const DARK = 0x0b1c24, CY = 0x8ff6ff;
+    part(new THREE.BoxGeometry(0.075, 0.13, 0.26), DARK, false, 0, -0.02, 0.2);                 // 枪托
+    part(new THREE.BoxGeometry(0.11, 0.15, 0.5), DARK, false, 0, 0, -0.17);                      // 机匣
+    part(new THREE.BoxGeometry(0.06, 0.13, 0.07), DARK, false, 0, -0.12, -0.02);                // 握把
+    part(new THREE.BoxGeometry(0.114, 0.022, 0.44), CY, true, 0, 0.045, -0.17);                 // 能量槽
+    part(new THREE.BoxGeometry(0.012, 0.1, 0.32), CY, true, 0.066, 0.05, -0.2);                 // 两片侧鳍
+    part(new THREE.BoxGeometry(0.012, 0.1, 0.32), CY, true, -0.066, 0.05, -0.2);
+    part(new THREE.CylinderGeometry(0.045, 0.05, 0.62, 12), DARK, false, 0, 0.01, -0.72, Math.PI / 2);   // 枪管外壳
+    h.beam = part(new THREE.CylinderGeometry(0.018, 0.018, 0.9, 8), CY, true, 0, 0.01, -0.62, Math.PI / 2);   // 枪管里的能量芯
+    h.coils = [-0.55, -0.72, -0.89].map(z => part(new THREE.TorusGeometry(0.068, 0.012, 6, 24), CY, true, 0, 0.01, z));
+    h.emit = part(new THREE.TorusGeometry(0.085, 0.016, 6, 28), CY, true, 0, 0.01, -1.05);       // 枪口发射环
+    h.beamMuzzle = new THREE.Group(); h.beamMuzzle.position.z = -1.1; h.beamG.add(h.beamMuzzle);
+  }
+  scene.add(h.root);
+  return h;
+}
+// 姿态参数：x z yaw 位置朝向；walk 走路幅度、ph 步相位；crouch 下蹲；aim 端枪(0 垂下 → 1 平举)；headYaw/headPitch 转头；
+// fall 中枪倒地进度、fallDir 往哪个方向倒（世界 xz，子弹飞去的方向；不给就往身后倒）；raise/wave 举火把；reach 双手前伸往下够；eat 手到嘴边；throw 抛东西；tremble 枪口发抖；hands 举手；s 缩放
+// knee 跪着（小腿贴地）；crawl 趴着爬（上身前倾、手撑地，配合 walk 手脚交替）；beg 跪着合手举到胸前、一下下作揖求饶
+const _qf = new THREE.Quaternion(), _af = V(0, 0, 0), _q1 = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
+// 两节手臂的 IK：手腕放到 tgt（上身坐标），肘尖朝 pole 那边；返回肩的朝向和肘弯曲角
+function ikArm(a, tgt, pole) {
+  const L1 = -a.el.position.y, L2 = -a.hand.position.y, d = tgt.clone().sub(a.sh.position), dl = clamp(d.length(), 0.05, (L1 + L2) * 0.995);
+  const bend = Math.PI - Math.acos(clamp((L1 * L1 + L2 * L2 - dl * dl) / (2 * L1 * L2), -1, 1));
+  const dn = d.normalize(), h0 = V(0, -L1 - L2 * Math.cos(bend), -L2 * Math.sin(bend)).normalize();
+  _q1.setFromUnitVectors(h0, dn);
+  const e = V(0, -1, 0).applyQuaternion(_q1), ep = e.addScaledVector(dn, -e.dot(dn)).normalize(), pp = pole.clone().addScaledVector(dn, -pole.dot(dn)).normalize();
+  let ang = Math.acos(clamp(ep.dot(pp), -1, 1)); if (ep.clone().cross(pp).dot(dn) < 0) ang = -ang;
+  return { q: _q2.setFromAxisAngle(dn, ang).multiply(_q1).clone(), bend };
+}
+const GRIP_R = V(0, -0.05, 0.0), GRIP_L = V(0, -0.03, -0.34), POLE_R = V(0.8, -1, 0.3), POLE_L = V(-0.6, -1, 0);
+function pose(h, s) {
+  const cr = s.crouch || 0, w = s.walk || 0, ph = s.ph || 0, f = s.fall || 0, kn = s.knee || 0, cw = s.crawl || 0, bg = s.beg || 0;
+  const fk = f < 1 ? Math.pow(f, 1.7) : 1;   // 先慢后快，像被重力拽倒
+  h.root.position.set(s.x, 0, s.z); h.root.rotation.set(0, s.yaw || 0, 0);
+  if (fk > 0 && s.fallDir) h.root.position.add(V(s.fallDir[0], 0, s.fallDir[1]).multiplyScalar(0.35 * (s.s || 1) * Math.sqrt(fk)));   // 被打得往后一挫
+  if (fk > 0) { const d = s.fallDir || [Math.sin(s.yaw || 0), Math.cos(s.yaw || 0)]; _af.set(d[1], 0, -d[0]).normalize(); h.root.quaternion.premultiply(_qf.setFromAxisAngle(_af, 1.5 * fk)); }
+  h.root.scale.setScalar(s.s || 1);
+  const base = h.o.kid ? 0.8 : 0.95;
+  const bob = bg * 0.5 * (1 + Math.sin((s.t || 0) * 7)) ** 2 / 4;   // 作揖：上身一下下往前点
+  const rk = s.recoil || 0, br = 0.014 * Math.sin((s.t || 0) * 2.3 + (s.bph || 0)) * (1 - w);   // 开枪的后坐；站着时的呼吸
+  h.hips.position.y = lerp(base - 0.36 * Math.min(cr, 1) * base / 0.95 - 0.12 * Math.max(0, cr - 1) - 0.03 * w * Math.abs(Math.cos(ph)) - 0.12 * Math.sin(Math.PI * Math.min(1, f * 1.4)), base * 0.57, kn);
+  h.torso.rotation.set(lerp(-0.08 - 0.36 * cr + 0.03 * w * Math.sin(ph * 2) - 0.25 * (s.reach || 0) + 0.3 * Math.sin(Math.PI * f), -1.2 + 0.05 * w * Math.sin(ph * 2), cw) - 0.45 * bob + 0.16 * rk + br, lerp(0.13, 0.1, cw) * w * Math.sin(ph), 0);
+  h.hips.rotation.set(0, -0.08 * w * Math.sin(ph), 0.035 * w * Math.sin(ph));   // 走路时胯和肩反着拧、左右轻轻摆
+  h.hips.position.x = 0.022 * Math.min(w, 1) * Math.sin(ph) * (1 - cw);          // 重心跟着落地的那只脚左右移
+  h.head.rotation.set((s.headPitch || 0) + 0.12 * cr - 0.04 + 1.0 * cw + 0.4 * bob, s.headYaw || 0, (s.headRoll || 0));
+  for (const l of h.legs) {
+    const p2 = ph + (l.side > 0 ? 0 : Math.PI), sw = Math.sin(p2);
+    l.hp.rotation.x = (sw > 0 ? 0.46 : 0.3) * w * sw + 1.0 * cr - 0.5 * Math.sin(Math.PI * f) * (l.side > 0 ? 1 : 0.6);   // 往前迈得比往后蹬大
+    l.kn.rotation.x = -(w * (0.1 + 0.75 * Math.max(0, -Math.cos(p2))) + 1.7 * cr + 0.9 * Math.sin(Math.PI * Math.min(1, f * 1.2)));   // 落地时膝盖也微屈，不是直棍
+    if (kn) { l.hp.rotation.x = lerp(l.hp.rotation.x, (cw ? 0.25 * w * sw : 0) + 0.1, kn); l.kn.rotation.x = lerp(l.kn.rotation.x, -1.5, kn); }   // 大腿竖直、小腿贴地
+    // 脚踝：脚掌放平（蹲下也贴地）；往前迈时脚尖翘、往后蹬时脚尖压下去；跪着时脚背贴地
+    const flat = -(l.hp.rotation.x + l.kn.rotation.x) * (1 - f), gait = w * (0.15 * Math.max(0, sw) - 0.4 * Math.max(0, -sw) * Math.max(0, -Math.cos(p2)));
+    l.an.rotation.x = lerp(flat + gait, -1.3, kn);
+  }
+  if (h.coat) h.coat.rotation.x = 0.04 * w * Math.sin(ph * 2) + 0.15 * Math.min(cr, 1);
+  const [L, Rr] = h.arms, aim = s.aim || 0, tr = s.tremble || 0;
+  if (h.rifle || (h.beamG && (s.beamK || 0) > 0)) {
+    const g = h.rifle || h.beamG, bl = 0.3 * aim * (1 - Math.min(1, w)) * (1 - cw);   // 端平时侧身（左肩往前），枪托抵进右肩窝
+    h.torso.rotation.y -= bl;
+    const gx = lerp(0.17, 0.11, aim), gz = lerp(-0.12, -0.3, aim);
+    g.position.set(gx * Math.cos(bl) + gz * Math.sin(bl), lerp(0.42, 0.6, aim), -gx * Math.sin(bl) + gz * Math.cos(bl));
+    g.rotation.set(lerp(-0.8, 0.0, aim) + 0.36 * cr + tr + 0.3 * rk, lerp(-0.35, -0.04, aim) + bl, 0);
+    Rr.sh.rotation.set(lerp(0.2, 0.5, aim) - 0.15 * cr, 0, -0.05); Rr.el.rotation.set(lerp(0.6, 1.0, aim), 0, 0);
+    L.sh.rotation.set(lerp(0.5, 0.95, aim) - 0.15 * cr, 0, 0.35); L.el.rotation.set(lerp(0.3, 0.55, aim), 0, 0);
+    if (h.rifle && h.beamG) h.beamG.visible = false;
+    // 两只手真的握在枪上：右手在扳机后、左手托着护木（IK），做别的动作时再松开
+    const ikW = 1 - clamp((s.reach || 0) + (s.eat || 0) + (s.throw || 0) + (s.hands || 0) + cw + bg + 1.5 * f, 0, 1);
+    if (ikW > 0) { g.updateMatrix();
+      for (const [a, gp, pole] of [[Rr, GRIP_R, POLE_R], [L, GRIP_L, POLE_L]]) { const r = ikArm(a, gp.clone().applyMatrix4(g.matrix), pole); a.sh.quaternion.slerp(r.q, ikW); a.el.rotation.x = lerp(a.el.rotation.x, r.bend, ikW); } }
+  } else if (h.o.torch) {
+    const up = s.raise || 0;
+    Rr.sh.rotation.set(lerp(0.1, 2.85, up), 0, lerp(0.05, 0.25 + 0.35 * (s.wave || 0), up)); Rr.el.rotation.set(lerp(0.2, 0.25, up), 0, 0);
+    L.sh.rotation.set(0.15 + 0.1 * w * Math.sin(ph), 0, -0.08); L.el.rotation.set(0.3, 0, 0);
+  } else {
+    for (const a of h.arms) { const sw = Math.sin(ph - 0.35 + (a.side > 0 ? Math.PI : 0)); a.sh.rotation.set(-0.5 * w * sw + 0.12 + 0.4 * cr, 0, 0.08 * a.side + 0.03 * w); a.el.rotation.set(0.25 + 0.3 * cr + 0.35 * w * Math.max(0, -sw), 0, 0); }   // 甩臂：比腿慢半拍，往前摆时肘弯得多
+  }
+  h.head.rotation.y = (s.headYaw || 0) - 0.8 * h.torso.rotation.y - h.hips.rotation.y; h.head.rotation.z = (s.headRoll || 0) - h.hips.rotation.z;   // 头不跟着上身拧，视线稳定
+  // 额外动作叠加
+  const rc = s.reach || 0, et = s.eat || 0, th = s.throw || 0;
+  if (rc) for (const a of h.arms) { a.sh.rotation.x = lerp(a.sh.rotation.x, 1.1, rc); a.el.rotation.x = lerp(a.el.rotation.x, 0.25, rc); }
+  if (et) { Rr.sh.rotation.x = lerp(Rr.sh.rotation.x, 0.9, et); Rr.sh.rotation.z = lerp(Rr.sh.rotation.z, -0.35, et); Rr.el.rotation.x = lerp(Rr.el.rotation.x, 2.2, et); }
+  if (th) { const k = Math.sin(Math.PI * Math.min(th, 1)); Rr.sh.rotation.x = lerp(Rr.sh.rotation.x, -0.45 + 1.3 * th, k); Rr.sh.rotation.z = lerp(Rr.sh.rotation.z, 0, k); Rr.el.rotation.x = lerp(Rr.el.rotation.x, 0.15, k); h.torso.rotation.x += 0.18 * k; }   // 低手往前一送，手不过腰——不像招手
+  const hu = s.hands || 0;   // 举起双手
+  if (hu) for (const a of h.arms) { a.sh.rotation.x = lerp(a.sh.rotation.x, 2.7, hu); a.sh.rotation.z = lerp(a.sh.rotation.z, 0.4 * a.side, hu); a.el.rotation.x = lerp(a.el.rotation.x, 0.5, hu); }
+  if (cw) for (const a of h.arms) { const p2 = ph + (a.side > 0 ? Math.PI : 0); a.sh.rotation.x = lerp(a.sh.rotation.x, 1.3 + 0.3 * w * Math.sin(p2), cw); a.sh.rotation.z = lerp(a.sh.rotation.z, 0.05 * a.side, cw); a.el.rotation.x = lerp(a.el.rotation.x, 0.15, cw); }
+  if (bg) for (const a of h.arms) { a.sh.rotation.x = lerp(a.sh.rotation.x, 1.35, bg); a.sh.rotation.z = lerp(a.sh.rotation.z, -0.42 * a.side, bg); a.el.rotation.x = lerp(a.el.rotation.x, 1.45, bg); }   // 两手合在下巴前
+  if (f > 0) for (const a of h.arms) { a.sh.rotation.x -= 1.1 * Math.sin(Math.PI * Math.min(1, f * 1.3)); a.sh.rotation.z += 0.5 * a.side * f; }
+}
+
+const A = makeHuman({ mat: matA, hat: 'brim', coat: true, rifle: true, pack: true });
+const B = makeHuman({ mat: matB, hat: 'cap', coat: true, rifle: true, slung: true, pack2: true });
+const KID = makeHuman({ mat: matKid, hat: 'hood', kid: true, beam: true });
+const TM = makeHuman({ mat: matTM, hat: 'none', torch: true });
+const HUNT = D.HUNTERS.map((h, i) => Object.assign(makeHuman({ mat: isFinite(D.firstShotAt(h.id)) ? matHd : matH, hat: ['brim', 'cap', 'hood', 'none'][i % 4], coat: i % 3 !== 0, rifle: true, cast: false }), { d: h }));
+
+// ---------- 火焰、枪火、弹道、果实、食物 ----------
+function glowTex(stops) {
+  const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d');
+  const g = x.createRadialGradient(64, 64, 0, 64, 64, 64); for (const [k, col] of stops) g.addColorStop(k, col);
+  x.fillStyle = g; x.fillRect(0, 0, 128, 128); const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const flameTex = glowTex([[0, 'rgba(255,240,200,1)'], [0.25, 'rgba(255,170,70,0.9)'], [0.6, 'rgba(200,80,20,0.25)'], [1, 'rgba(0,0,0,0)']]);
+const flashTex = glowTex([[0, 'rgba(255,255,245,1)'], [0.2, 'rgba(255,220,160,0.8)'], [1, 'rgba(0,0,0,0)']]);
+const cyanTex = glowTex([[0, 'rgba(235,255,255,1)'], [0.25, 'rgba(120,235,255,0.7)'], [1, 'rgba(0,0,0,0)']]);
+const sprite = (tex, fog) => { const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, blending: THREE.AdditiveBlending, depthWrite: false, fog: !!fog, transparent: true })); scene.add(s); return s; };
+const flame = sprite(flameTex), flameHalo = sprite(flameTex); flameHalo.material.opacity = 0.25;
+const MUZ = [0, 1, 2, 3, 4].map(() => sprite(flashTex));
+const tracerGeo = new THREE.CylinderGeometry(0.012, 0.012, 1, 6, 1, true).translate(0, 0.5, 0);
+const TRACERS = [0, 1, 2, 3, 4].map(() => { const m = new THREE.Mesh(tracerGeo, new THREE.MeshBasicMaterial({ color: 0xe8f2ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false })); scene.add(m); return m; });
+const fruit = new THREE.Mesh(new THREE.SphereGeometry(0.07, 12, 8), new THREE.MeshBasicMaterial({ color: 0xbff8ff })); scene.add(fruit);
+// 灵草：小孩走到这里时，地下先亮，再钻出一根茎、四片叶子展开，顶上结出发光的果子
+const herbMat = new THREE.MeshBasicMaterial({ color: 0x46c4d0, transparent: true, fog: true });
+const herb = new THREE.Group(); herb.position.set(D.FRUIT[0], 0, D.FRUIT[2]); scene.add(herb);
+const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.024, 1, 6).translate(0, 0.5, 0), herbMat); herb.add(stem);
+const leafGeo = new THREE.SphereGeometry(1, 10, 6); leafGeo.scale(0.17, 0.014, 0.06); leafGeo.translate(0.17, 0, 0);
+const LEAVES = [0.2, 0.36, 0.52, 0.68].map((hh, i) => { const pv = new THREE.Group(); pv.rotation.y = i * 2.4 + 0.5; const l = new THREE.Mesh(leafGeo, herbMat); pv.add(l); herb.add(pv); return { pv, l, hh, t0: 0.35 + i * 0.2 }; });
+const soilGlow = sprite(cyanTex, true);
+const HERB_H = 0.62;
+// B 吃下去变强：一圈金光从脚扫到头，身上的轮廓光从冷蓝变金
+const foodGlow = sprite(flameTex, true);
+const goldRing = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.022, 6, 48), new THREE.MeshBasicMaterial({ color: 0xffd28a, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false })); scene.add(goldRing);
+const goldGlow = sprite(flameTex, true);
+const goldLight = pointLight(0xffc070, false);
+const fruitGlow = sprite(cyanTex, true);
+const kidGlow = sprite(cyanTex, true);
+const food = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.07, 0.08), new THREE.MeshStandardMaterial({ color: 0x8a6034, roughness: 0.8, emissive: 0x3a2008 })); scene.add(food);
+const EYES = [0, 1].map(() => { const s = sprite(cyanTex, true); s.material.color.set(0xdfe8ff); return s; });
+// 发现的那一下：A 眼里一道十字闪光；雾里 B 的两只眼睛反光
+const starTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d');
+  const g = x.createRadialGradient(64, 64, 0, 64, 64, 22); g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(1, 'rgba(255,255,255,0)'); x.fillStyle = g; x.fillRect(0, 0, 128, 128);
+  for (const [w, h] of [[128, 3], [3, 128]]) { const l = x.createRadialGradient(64, 64, 0, 64, 64, 64); l.addColorStop(0, 'rgba(255,250,235,1)'); l.addColorStop(1, 'rgba(255,250,235,0)'); x.fillStyle = l; x.fillRect(64 - w / 2, 64 - h / 2, w, h); }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const AGLINT = sprite(starTex, false); AGLINT.material.color.set(0xffe6b8); AGLINT.visible = false;
+const BEYES = [0, 1].map(() => { const s = sprite(cyanTex, false); s.material.color.set(0xe6f6ff); s.visible = false; return s; });
+const HEYES = D.HUNTERS.map(() => [0, 1].map(() => { const s = sprite(cyanTex, false); s.material.color.set(0xe6f6ff); s.visible = false; return s; }));
+
+// ---------- 结尾：活着的人化成星系；光粒、爆炸 ----------
+// 每个活着的人：身上先亮起来 → 身体表面撒满光点 → 身体扭起来、散开 → 旋成一团小星系 → 一边长大一边飘到太空里各自的位置。
+// 星系照真实的样子做：旋涡（核球偏黄、旋臂偏蓝、粉色电离氢区、盘很薄）、棒旋、椭圆、不规则、星云；外圈慢里圈快地自转。
+// 位置全在顶点着色器里按时间算，CPU 每帧只更新几个 uniform。
+const SYS = D.SYSTEMS, CEN = V(...D.CENTER);
+const bloomK = t => sstep(T.BLOOM0, T.BLOOM1, t);   // 像发面：慢慢胀开
+const bloomY = t => sstep(T.M_FORM, T.BLOOM0 + 0.8, t);   // 上下方向散得快：化开后很快就有厚度，不挤成一条线
+const Rg = rng(99), gauss = () => (Rg() + Rg() + Rg() + Rg() - 2) * 0.87;
+SYS.forEach(s => {
+  s.f = V(s.fx, s.fy, s.fz); s.g = s.kind !== 'hunter' ? s.f.clone() : V(s.x, 1.0, s.z); s.p = s.g.clone(); s.vel = V(...(s.v || [0, 0, 0])); s.app = s.app || 0; s.hs = s.hs || 1;
+  const n = V(gauss(), gauss(), gauss()).normalize();
+  s.q = new THREE.Quaternion().setFromUnitVectors(V(0, 1, 0), n).multiply(new THREE.Quaternion().setFromAxisAngle(V(0, 1, 0), Rg() * 6.283));
+  s.br = 0.7 + 0.5 * Rg(); s.delay = Rg();
+});
+const sysPos = (s, t) => s.kind === 'deep' ? s.p.copy(s.f) : s.kind === 'layer' ? s.p.copy(s.f).addScaledVector(s.vel, t - s.app) : s.p.copy(s.g).lerp(s.f, bloomK(t)).setY(lerp(s.g.y, s.f.y, bloomY(t))).addScaledVector(s.f.clone().sub(s.g), 0.012 * Math.max(0, t - T.BLOOM1));   // 之后还在极慢地胀
+const sysScale = (s, t) => s.kind !== 'hunter' ? s.gr : lerp(1.3 * s.hs, s.gr, Math.pow(bloomK(t), 0.8));   // 和着色器里一致；个子大的人一开始就大
+// 一颗星在星系里的局部位置（以星系半径为 1）、颜色、大小、亮度
+// 行星系统、涡旋、星系群、星系团、超星系团（宇宙网）、星河、单独的星球：形状都由一颗颗光点拼出来
+const rotXY = (p, ax, ay) => { const y1 = p[1] * Math.cos(ax) - p[2] * Math.sin(ax), z1 = p[1] * Math.sin(ax) + p[2] * Math.cos(ax), x2 = p[0] * Math.cos(ay) + z1 * Math.sin(ay), z2 = -p[0] * Math.sin(ay) + z1 * Math.cos(ay); return [x2, y1, z2]; };
+function galStar(g) {
+  let x, y, z, c, sz = 0.011 * (0.6 + Rg()), b = 0.45 + 0.55 * Rg();
+  if (g.type === 'lone') {   // 一颗星球：亮核 + 一点光晕
+    if (Rg() < 0.7) { x = gauss() * 0.04; y = gauss() * 0.04; z = gauss() * 0.04; sz = 0.18 + 0.12 * Rg(); b = 1.2; } else { x = gauss() * 0.1; y = gauss() * 0.1; z = gauss() * 0.1; sz = 0.6 + 0.4 * Rg(); b = 0.12; }
+    return { x, y, z, c: g.pal[0], sz, b };
+  }
+  if (g.type === 'planetary') {   // 恒星 + 几颗行星（一小团一小团）+ 小行星带 + 沿轨道的一层淡尘
+    const r0 = Rg();
+    if (r0 < 0.12) { x = gauss() * 0.025; y = gauss() * 0.025; z = gauss() * 0.025; c = g.star; sz = 0.03 + 0.02 * Rg(); b = 1.6; }
+    else if (r0 < 0.15) { x = gauss() * 0.05; y = gauss() * 0.05; z = gauss() * 0.05; c = g.star; sz = 0.25 + 0.15 * Rg(); b = 0.08; }
+    else if (r0 < 0.6) { const pl = g.planets[Math.floor(Rg() * g.planets.length)]; x = Math.cos(pl.ph) * pl.r + gauss() * pl.s; z = Math.sin(pl.ph) * pl.r + gauss() * pl.s; y = gauss() * pl.s; c = pl.c; sz = 0.012 + 0.01 * Rg(); b = 0.9; }
+    else if (r0 < 0.8) { const a = Rg() * 6.283, rr = g.belt + gauss() * 0.035; x = Math.cos(a) * rr; z = Math.sin(a) * rr; y = gauss() * 0.012; c = [0.8, 0.72, 0.62]; sz = 0.007 + 0.006 * Rg(); b = 0.45; }
+    else { const pl = g.planets[Math.floor(Rg() * g.planets.length)], a = Rg() * 6.283; x = Math.cos(a) * pl.r; z = Math.sin(a) * pl.r; y = gauss() * 0.004; c = [0.6, 0.72, 0.95]; sz = 0.006; b = 0.12; }
+    return { x, y, z, c, sz, b };
+  }
+  if (g.type === 'vortex') {   // 像螺旋桨搅过的水：很多条细长的涡旋丝，绕得很紧，中间一个空的涡眼
+    const arm = Math.floor(Rg() * g.arms), rr = 0.1 + Math.pow(Rg(), 0.8) * 1.1;
+    const th = g.off + arm * 6.283 / g.arms + g.wind * Math.log(rr / 0.1) + 0.3 * Math.sin(rr * 13 + arm * 1.7) + gauss() * 0.05, sp = 0.01 + 0.02 * rr;
+    x = Math.cos(th) * rr + gauss() * sp; z = Math.sin(th) * rr + gauss() * sp; y = gauss() * 0.03 + 0.05 * Math.sin(th * 2 + rr * 5);
+    c = Rg() < 0.15 ? [1, 1, 1] : rr < 0.4 ? [0.78, 0.9, 1] : [0.55 + 0.2 * Rg(), 0.78, 1]; sz = 0.009 + 0.008 * Rg(); b = 0.5 + 0.5 * Rg();
+    return { x, y, z, c, sz, b };
+  }
+  if (g.type === 'group') {   // 星系群：两三个大星系 + 一圈矮星系，各有各的朝向
+    const sub = g.subs[pickIdx(g.subW)], st = sub.g ? galStar(sub.g) : null;
+    let q;
+    if (st) { q = rotXY([st.x * sub.r, st.y * sub.r, st.z * sub.r], sub.ax, sub.ay); c = st.c; sz = st.sz * Math.max(0.4, sub.r) * 1.2; b = st.b; }
+    else { q = [gauss() * sub.r, gauss() * sub.r * 0.7, gauss() * sub.r]; c = sub.c; sz = 0.006 + 0.004 * Rg(); b = 0.6 * Rg() + 0.3; }
+    return { x: sub.x + q[0], y: sub.y + q[1], z: sub.z + q[2], c, sz, b };
+  }
+  if (g.type === 'cluster') {   // 星系团：中间一个巨大的椭圆星系，周围上百个小星系（多是椭圆的），再加一层团内的弥散光
+    const r0 = Rg();
+    if (r0 < 0.06) { const p = [gauss() * 0.35, gauss() * 0.3, gauss() * 0.35]; return { x: p[0], y: p[1], z: p[2], c: [1, 0.82, 0.6], sz: 0.12 + 0.1 * Rg(), b: 0.025 }; }
+    const m = r0 < 0.2 ? g.members[0] : g.members[1 + Math.floor(Rg() * (g.members.length - 1))];
+    const q = m.disc ? rotXY([gauss() * m.r, gauss() * m.r * 0.08, gauss() * m.r], m.ax, m.ay) : [gauss() * m.r, gauss() * m.r * 0.8, gauss() * m.r];
+    return { x: m.x + q[0], y: m.y + q[1], z: m.z + q[2], c: m.c, sz: 0.006 + 0.005 * Rg(), b: 0.9 + 0.7 * Rg() };
+  }
+  if (g.type === 'web') {   // 超星系团 / 宇宙网：几个结点（星系团）之间连着细长的纤维，中间是空洞
+    const r0 = Rg();
+    if (r0 < 0.3) { const n = g.nodes[Math.floor(Rg() * g.nodes.length)], k = Math.abs(gauss()) * n[3]; const d = [gauss(), gauss(), gauss()], l = Math.hypot(...d);
+      x = n[0] + d[0] / l * k; y = n[1] + d[1] / l * k; z = n[2] + d[2] / l * k; c = [1, 0.78, 0.55]; b *= 1.2; }
+    else if (r0 < 0.93) { const [a, bb, bd] = g.edges[Math.floor(Rg() * g.edges.length)], u = Rg(), w = (0.03 + 0.03 * Math.sin(u * Math.PI)) * (Rg() < 0.25 ? 2.2 : 1);
+      x = lerp(a[0], bb[0], u) + bd[0] * Math.sin(u * Math.PI) + gauss() * w; y = lerp(a[1], bb[1], u) + bd[1] * Math.sin(u * Math.PI) + gauss() * w; z = lerp(a[2], bb[2], u) + bd[2] * Math.sin(u * Math.PI) + gauss() * w;
+      c = Rg() < 0.5 ? [0.62, 0.75, 1] : [1, 0.85, 0.66]; }
+    else { const u = Rg() * 2 - 1, a = Rg() * 6.283, q = Math.sqrt(1 - u * u), rr = Math.cbrt(Rg()); x = q * Math.cos(a) * rr; y = u * rr * 0.7; z = q * Math.sin(a) * rr; c = [0.7, 0.75, 0.9]; b *= 0.4; }
+    return { x, y, z, c, sz: 0.006 + 0.005 * Rg(), b: b * 2 };
+  }
+  if (g.type === 'river') {   // 混沌的星河：一条弯弯扭扭、忽宽忽窄的星流，里面翻着发光的气体
+    const u = Rg() * 2 - 1, cx = u * 1.15, cz = 0.32 * Math.sin(u * 2.4 + g.off) + 0.14 * Math.sin(u * 5.7 + g.off * 2), cy = 0.14 * Math.sin(u * 3.1 + g.off);
+    const w = 0.07 + 0.11 * Math.pow(Math.sin(u * 3.6 + g.off), 2), r0 = Rg();
+    x = cx + gauss() * w * 0.4; z = cz + gauss() * w; y = cy + gauss() * w * 0.5;
+    x += 0.04 * Math.sin(z * 17 + y * 9); z += 0.04 * Math.sin(x * 13);
+    if (r0 < 0.3) { c = g.pal[Rg() < 0.5 ? 0 : 1]; sz = 0.06 + 0.1 * Rg(); b = 0.012 + 0.016 * Rg(); }
+    else if (r0 < 0.34) { c = [1, 0.95, 0.9]; sz = 0.016; b = 1.4; }
+    else { c = Rg() < 0.6 ? [0.72 + 0.15 * Rg(), 0.84, 1] : [1, 0.86, 0.68]; sz = 0.007 + 0.006 * Rg(); b *= 1.3; }
+    return { x, y, z, c, sz, b };
+  }
+  const sph = (r, fl) => { const u = Rg() * 2 - 1, a = Rg() * 6.283, q = Math.sqrt(1 - u * u); return [q * Math.cos(a) * r, u * r * fl, q * Math.sin(a) * r]; };
+  const expR = (s, max) => Math.min(max, s * -Math.log(1 - Rg() * 0.985));
+  if (g.type === 'elliptical') {
+    [x, y, z] = sph(Math.pow(expR(0.3, 1.3), 1.25), g.fl); c = [1, 0.8 + 0.08 * Rg(), 0.58 + 0.08 * Rg()];
+    if (Rg() < 0.04) { sz = 0.12 + 0.12 * Rg(); b = 0.05; x *= 0.4; y *= 0.4; z *= 0.4; }       // 软的光晕
+  } else if (g.type === 'irregular') {
+    const k = Math.floor(Rg() * g.clumps.length), cl = g.clumps[k];
+    x = cl[0] + gauss() * cl[2]; z = cl[1] + gauss() * cl[2] * 0.8; y = gauss() * 0.07;
+    c = Rg() < 0.12 ? [1, 0.48, 0.68] : [0.68 + 0.2 * Rg(), 0.82, 1];
+    if (Rg() < 0.05) { sz = 0.1 + 0.12 * Rg(); b = 0.05; }
+  } else if (g.type === 'nebula') {
+    const k = Math.floor(Rg() * g.clumps.length), cl = g.clumps[k], w = cl[2] * (0.6 + Rg());
+    x = cl[0] + gauss() * w * 1.3; z = cl[1] + gauss() * w; y = (cl[3] || 0) + gauss() * w * 0.9;
+    x += 0.08 * Math.sin(z * 9 + y * 5); z += 0.08 * Math.sin(x * 7 - y * 4); y += 0.06 * Math.sin(x * 6 + z * 3);   // 翻卷的气体
+    if (Rg() < 0.8) { c = g.pal[k % 2]; sz = 0.08 + 0.16 * Rg(); b = 0.01 + 0.014 * Rg(); }      // 发光的气体
+    else { c = [0.85, 0.92, 1]; sz *= 1.3; b *= 1.3; }                                           // 里面新生的亮星
+  } else {   // 旋涡 / 棒旋
+    const bar = g.type === 'barred', r0 = Rg();
+    if (r0 < 0.15) { [x, y, z] = sph(expR(0.07, 0.35), 0.6); c = [1, 0.84, 0.6]; b *= 1.4; }
+    else if (r0 < 0.2) { [x, y, z] = sph(expR(0.12, 0.4), 0.5); c = [1, 0.8, 0.6]; sz = 0.08 + 0.08 * Rg(); b = 0.05; }   // 核球的光晕
+    else if (bar && r0 < 0.32) { x = gauss() * 0.24; z = gauss() * 0.045; y = gauss() * 0.02; c = [1, 0.86, 0.66]; b *= 1.2; }
+    else {
+      const rs = bar ? 0.26 : 0.08, rr = rs + expR(0.3, 1.25 - rs), diffuse = Rg() < 0.32;
+      const arm = Math.floor(Rg() * g.arms), th = diffuse ? Rg() * 6.283 : g.off + arm * 6.283 / g.arms + g.wind * Math.log(rr / rs) + 0.22 * Math.sin(rr * 6 + arm * 2.1 + g.off) + gauss() * 0.16;   // 旋臂不完全对称
+      const sp = 0.025 + 0.03 * rr;
+      x = Math.cos(th) * rr + gauss() * sp; z = Math.sin(th) * rr + gauss() * sp; y = gauss() * 0.018 * (1.4 - 0.5 * rr);
+      if (diffuse) c = rr < 0.35 ? [1, 0.86, 0.68] : [0.9, 0.9, 0.92];
+      else if (Rg() < 0.07) { c = [1, 0.42, 0.62]; sz *= 2.4; b *= 1.5; }                          // 电离氢区：旋臂上一粒粒粉红
+      else c = rr < 0.3 ? [1, 0.9, 0.75] : [0.68 + 0.14 * Rg(), 0.82, 1];
+    }
+  }
+  return { x, y, z, c, sz, b };
+}
+const pickIdx = W => { let r = Rg() * W[W.length - 1], i = 0; while (W[i] < r) i++; return i; };
+function galParams(s) {
+  const g = { type: s.type, off: Rg() * 6.283, arms: s.type === 'barred' ? 2 : Rg() < 0.55 ? 2 : 3, wind: 2.6 + Rg() * 1.4, fl: 0.55 + 0.4 * Rg() };
+  if (s.type === 'barred') g.off = 0;
+  g.clumps = []; const nc = s.type === 'nebula' ? 11 : 4 + Math.floor(Rg() * 3);
+  for (let i = 0; i < nc; i++) { const a = Rg() * 6.283, r = Rg() * 0.55; g.clumps.push(s.type === 'nebula' ? [gauss() * 0.38, gauss() * 0.3, 0.06 + 0.22 * Rg() * Rg(), gauss() * 0.25] : [Math.cos(a) * r, Math.sin(a) * r, 0.12 + 0.2 * Rg()]); }
+  const P = [[[1, 0.32, 0.5], [0.95, 0.5, 0.4]], [[0.3, 0.72, 0.95], [0.55, 0.45, 1]], [[1, 0.55, 0.32], [1, 0.35, 0.55]], [[0.35, 0.85, 0.75], [0.4, 0.55, 1]]];
+  g.pal = P[Math.floor(Rg() * P.length)];
+  if (s.type === 'lone') g.pal = [[[1, 0.92, 0.8], [0.7, 0.85, 1], [1, 0.7, 0.5], [0.6, 0.95, 1], [1, 0.85, 0.6]][Math.floor(Rg() * 5)]];
+  if (s.type === 'planetary') {
+    g.star = [[1, 0.92, 0.72], [1, 0.75, 0.5], [0.8, 0.88, 1]][Math.floor(Rg() * 3)]; g.planets = []; g.belt = 0.4 + 0.15 * Rg();
+    const PC = [[0.8, 0.72, 0.65], [0.95, 0.85, 0.6], [0.45, 0.7, 1], [1, 0.55, 0.4], [0.95, 0.82, 0.6], [0.7, 0.9, 1]];
+    for (let i = 0, n = 4 + Math.floor(Rg() * 4); i < n; i++) g.planets.push({ r: 0.12 + i * (1.0 / n) + 0.04 * Rg(), ph: Rg() * 6.283, s: 0.01 + 0.025 * Rg() * (i > n / 2 ? 1.6 : 1), c: PC[Math.floor(Rg() * PC.length)] });
+  }
+  if (s.type === 'vortex') { g.arms = 6 + Math.floor(Rg() * 5); g.wind = 3.2 + 2 * Rg(); }
+  if (s.type === 'group') {   // 两个大旋涡隔着一段距离，一个中等的，十来个矮星系散在周围
+    const sp = (type, r) => ({ type, off: Rg() * 6.283, arms: 2, wind: 2.6 + Rg() * 1.2, fl: 0.7, clumps: g.clumps, pal: g.pal });
+    const a = Rg() * 6.283; g.subs = [
+      { x: Math.cos(a) * 0.42, y: gauss() * 0.1, z: Math.sin(a) * 0.42, r: 0.3, g: sp('spiral'), w: 30 },
+      { x: -Math.cos(a) * 0.38, y: gauss() * 0.1, z: -Math.sin(a) * 0.38, r: 0.24, g: sp(Rg() < 0.5 ? 'spiral' : 'barred'), w: 24 },
+      { x: gauss() * 0.4, y: gauss() * 0.2, z: gauss() * 0.4, r: 0.11, g: sp('spiral'), w: 8 }];
+    for (let i = 0, n = 10 + Math.floor(Rg() * 8); i < n; i++) { const host = g.subs[i % 2], rr = 0.08 + 0.5 * Rg(), aa = Rg() * 6.283;
+      g.subs.push({ x: (i < 8 ? host.x : 0) + Math.cos(aa) * rr, y: gauss() * 0.18, z: (i < 8 ? host.z : 0) + Math.sin(aa) * rr, r: 0.015 + 0.03 * Rg(), c: Rg() < 0.5 ? [0.9, 0.85, 0.75] : [0.7, 0.82, 1], w: 1.6 }); }
+    for (const u of g.subs) { u.ax = (Rg() - 0.5) * 2.4; u.ay = Rg() * 6.283; }
+    let acc = 0; g.subW = g.subs.map(u => acc += u.w);
+  }
+  if (s.type === 'cluster') {
+    g.members = [{ x: 0, y: 0, z: 0, r: 0.09, c: [1, 0.84, 0.62] }];
+    for (let i = 0, n = 90 + Math.floor(Rg() * 50); i < n; i++) {
+      const u = Rg() * 2 - 1, a = Rg() * 6.283, q = Math.sqrt(1 - u * u), rr = 0.05 + 0.95 * Math.pow(Rg(), 1.6), disc = Rg() < 0.3;
+      g.members.push({ x: q * Math.cos(a) * rr, y: u * rr * 0.8, z: q * Math.sin(a) * rr, r: 0.008 + 0.022 * Math.pow(Rg(), 2), disc, ax: Rg() * 3, ay: Rg() * 6.283, c: disc ? [0.72, 0.84, 1] : [1, 0.82 + 0.06 * Rg(), 0.6] });
+    }
+  }
+  if (s.type === 'web') {
+    g.nodes = []; for (let i = 0, n = 8 + Math.floor(Rg() * 5); i < n; i++) { const u = Rg() * 2 - 1, a = Rg() * 6.283, q = Math.sqrt(1 - u * u), rr = 0.2 + 0.8 * Math.cbrt(Rg()); g.nodes.push([q * Math.cos(a) * rr, u * rr * 0.7, q * Math.sin(a) * rr, 0.04 + 0.06 * Rg()]); }
+    g.edges = []; const D2 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    g.nodes.forEach((a, i) => g.nodes.map((b, j) => [j, D2(a, b)]).filter(e => e[0] !== i).sort((p, q) => p[1] - q[1]).slice(0, 2 + (Rg() < 0.4 ? 1 : 0))
+      .forEach(([j, d]) => { if (j > i || Rg() < 0.3) g.edges.push([a, g.nodes[j], [gauss() * 0.12 * d, gauss() * 0.12 * d, gauss() * 0.12 * d]]); }));
+  }
+  return g;
+}
+// 一个人身体表面上的随机点（按三角形面积取样，摆成化开那一刻的姿势）
+function bodySampler(h) {
+  pose(h, stateH(h, T.M_DIS)); h.root.updateMatrixWorld(true);
+  const tris = [], cum = []; let tot = 0; const a = V(0, 0, 0), b = V(0, 0, 0), c = V(0, 0, 0), e1 = V(0, 0, 0), e2 = V(0, 0, 0);
+  h.root.traverse(o => {
+    if (!o.isMesh) return; const p = o.geometry.attributes.position, ix = o.geometry.index, n = ix ? ix.count : p.count;
+    for (let i = 0; i < n; i += 3) {
+      a.fromBufferAttribute(p, ix ? ix.getX(i) : i).applyMatrix4(o.matrixWorld); b.fromBufferAttribute(p, ix ? ix.getX(i + 1) : i + 1).applyMatrix4(o.matrixWorld); c.fromBufferAttribute(p, ix ? ix.getX(i + 2) : i + 2).applyMatrix4(o.matrixWorld);
+      tot += e1.subVectors(b, a).cross(e2.subVectors(c, a)).length() / 2; tris.push(a.clone(), b.clone(), c.clone()); cum.push(tot);
+    }
+  });
+  return () => {
+    const r = Rg() * tot; let lo = 0, hi = cum.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (cum[m] < r) lo = m + 1; else hi = m; }
+    let u = Rg(), v = Rg(); if (u + v > 1) { u = 1 - u; v = 1 - v; }
+    const A0 = tris[lo * 3]; return A0.clone().addScaledVector(e1.subVectors(tris[lo * 3 + 1], A0), u).addScaledVector(e2.subVectors(tris[lo * 3 + 2], A0), v);
+  };
+}
+const NPT = { planetary: 1600, spiral: 3000, barred: 3000, elliptical: 2400, irregular: 2400, vortex: 3200, nebula: 4500, river: 6000, group: 6000, cluster: 7000, web: 8000, lone: 30 };
+const GAL_N = s => s.kind === 'hunter' ? NPT[s.type] : s.kind === 'layer' ? Math.round(NPT[s.type] * (s.type === 'lone' ? 1 : 0.7)) : 0;   // 深处的星系全用贴图
+const SPIN = { spiral: 1, barred: 1, irregular: 0.4, elliptical: 0.12, nebula: 0.08, planetary: 1.6, vortex: 1.5, group: 0.08, cluster: 0.03, web: 0.02, river: 0.05, lone: 0 };
+const galGeo = new THREE.BufferGeometry(), GA = {};
+function buildGalaxies() {   // 要用到 stateH，放到角色状态函数之后调用
+  let NG = 0; for (const s of SYS) NG += GAL_N(s);
+  for (const [k, n] of [['position', 3], ['aPol', 3], ['aG', 3], ['aF', 3], ['aQ', 4], ['aM', 4], ['aX', 4], ['aColor', 3], ['aSize', 1], ['aSpin', 1]]) { GA[k] = new Float32Array(NG * n); galGeo.setAttribute(k, new THREE.BufferAttribute(GA[k], n)); }
+  let k = 0;
+  for (const s of SYS) {
+    const g = galParams(s), h = HUNT.find(x => x.d.id === s.id), body = h ? bodySampler(h) : null, kind = s.kind === 'hunter' ? 0 : s.kind === 'deep' ? 1 : 2;
+    s.halo = /nebula|river/.test(s.type) ? g.pal[0] : s.type === 'lone' ? g.pal[0] : s.type === 'planetary' ? g.star : /elliptical|cluster/.test(s.type) ? [1, 0.8, 0.6] : /irregular|vortex|web/.test(s.type) ? [0.7, 0.8, 1] : [1, 0.86, 0.66];
+    for (let i = 0; i < GAL_N(s); i++, k++) {
+      const st = galStar(g), bp = body ? body() : s.f, bb = st.b * s.br;
+      GA.position.set([bp.x, bp.y, bp.z], k * 3);
+      GA.aPol.set([Math.hypot(st.x, st.z), Math.atan2(st.z, st.x), st.y], k * 3);
+      GA.aG.set([s.g.x, s.g.y, s.g.z], k * 3); GA.aF.set([s.f.x, s.f.y, s.f.z], k * 3);
+      GA.aQ.set([s.q.x, s.q.y, s.q.z, s.q.w], k * 4);
+      GA.aM.set([s.gr, Math.min(s.die, 9999), kind === 1 ? s.delay : Rg(), kind], k * 4); GA.aX.set([s.vel.x, s.vel.y, s.vel.z, kind === 0 ? s.hs : s.app], k * 4);
+      GA.aColor.set([st.c[0] * bb, st.c[1] * bb, st.c[2] * bb], k * 3); GA.aSize[k] = st.sz; GA.aSpin[k] = SPIN[s.type];
+    }
+  }
+}
+const galMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
+  uniforms: { uScale: { value: 1 }, uT: { value: 0 }, uDis: { value: T.M_DIS }, uForm: { value: T.M_FORM }, uB0: { value: T.BLOOM0 }, uB1: { value: T.BLOOM1 }, uDeep: { value: T.M_FORM - 0.2 }, uK: { value: 1 } },
+  vertexShader: `
+    uniform float uScale, uT, uDis, uForm, uB0, uB1, uDeep, uK;
+    attribute vec3 aPol, aG, aF, aColor; attribute vec4 aQ, aM, aX; attribute float aSize, aSpin;
+    varying vec3 vC;
+    vec3 qrot(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+    vec3 hash3(float n) { return fract(sin(vec3(n, n * 1.31 + 1.7, n * 2.13 + 4.3)) * 43758.5453) * 2.0 - 1.0; }
+    void main() {
+      float gr = aM.x, die = aM.y, sd = aM.z, kind = aM.w;
+      bool deep = kind > 0.5 && kind < 1.5, layer = kind > 1.5, fixd = deep || layer;
+      float kb = fixd ? 1.0 : smoothstep(uB0, uB1, uT);
+      vec3 c = mix(aG, aF, kb); c.y = mix(aG.y, aF.y, fixd ? 1.0 : smoothstep(uForm, uB0 + 0.8, uT)); c += (fixd ? vec3(0.0) : (aF - aG) * 0.012 * max(0.0, uT - uB1)) + aX.xyz * (uT - aX.w);
+      float sc = fixd ? gr : mix(1.3 * aX.w, gr, pow(kb, 0.8));   // 人：aX.w 存体型
+      // 自转：里圈快外圈慢；刚成形时从扭着的样子快速旋进来，再慢下来（楼层里的天体从自己显现那一刻起旋进来）
+      float age = max(0.0, uT - (layer ? aX.w : uForm)), r = aPol.x, fr = 0.35 / (0.25 + r);
+      float th = aPol.y + aSpin * (0.1 * age - 2.6 * fr * exp(-age / 1.2));
+      vec3 loc = vec3(cos(th) * r, aPol.z, sin(th) * r);
+      float b = 1.0;
+      vec3 p = c + qrot(aQ, loc * sc), col = aColor;
+      float wsz = aSize * sc;
+      if (!deep) {
+        // 身体：先在表面上亮起来，再扭着散开（越往上扭得越多），最后被拽进星系里
+        float kd = smoothstep(uDis + sd * 0.3, uDis + 0.35 + sd * 0.3, uT);
+        float tw = smoothstep(uDis + 0.1, uForm + 0.9, uT);
+        vec3 d = position - aG;
+        float ang = tw * tw * (2.0 + 2.5 * (d.y + 1.0)) * (0.7 + 0.6 * sd), ca = cos(ang), sa = sin(ang);
+        d.xz = vec2(ca * d.x - sa * d.z, sa * d.x + ca * d.z);
+        d.xz *= 1.0 + 1.5 * tw * tw; d.y *= 1.0 - 0.6 * tw;
+        d += hash3(sd * 31.1) * 0.35 * tw;
+        float kf = smoothstep(uForm + sd * 0.5, uB0 + 0.2 + sd * 0.5, uT);
+        p = mix(aG + vec3(0.0, c.y - aG.y, 0.0) + d, p, kf);   // 还没旋进星系的光点跟着整团一起升降，不拉成竖条
+        col = mix(vec3(0.7, 0.82, 1.0), aColor, kf);
+        wsz = mix(0.035, wsz, kf);
+        b *= kd;                                                             // 成形后一直由光点画出形状（不再换成贴图）
+      } else if (layer) { float ka = smoothstep(aX.w, aX.w + 1.2, uT); b *= ka; p = c + (p - c) * mix(1.6, 1.0, ka); }   // 一边旋进来一边亮起来
+      else b *= smoothstep(uDeep + sd * 2.4, uDeep + 1.0 + sd * 2.4, uT);
+      // 被打中：先猛地一亮，再整团往外炸散、熄掉（不管还是光点人还是已经成了星系）
+      float dt = uT - die;
+      if (dt > 0.0) { float ek = 1.0 - exp(-dt * 2.2); p = c + (p - c) * (1.0 + 3.0 * ek) + hash3(sd * 57.3) * sc * 0.9 * ek; b *= (1.0 - smoothstep(0.1, 1.1, dt)) * (1.0 + 5.0 * exp(-dt / 0.1)); col = mix(col, vec3(1.0, 0.85, 0.65), exp(-dt / 0.25)); }
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      float px = wsz * uScale / max(0.05, -mv.z);
+      vC = col * b * uK * max(min(1.0, px * px), 0.1);              // 小于一个像素就按面积变暗（留个底，远处的星系还看得见）
+      gl_PointSize = clamp(px, 1.0, 64.0);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: 'varying vec3 vC; void main(){ vec2 p = gl_PointCoord*2.0-1.0; float d = dot(p,p); if (d>1.0) discard; gl_FragColor = vec4(vC*exp(-d*5.0), 1.0); }',
+});
+const GALS = new THREE.Points(galGeo, galMat); GALS.frustumCulled = false; scene.add(GALS);
+// 太空里的软光点：星系的晕、背景星、远处一粒粒的小星系、击中的闪光
+function spacePoints(n, maxPx) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  g.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(n), 1));
+  g.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  const mat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
+    uniforms: { uScale: { value: 1 }, uAlpha: { value: 0 } },
+    vertexShader: `uniform float uScale; uniform float uAlpha; attribute float aSize; attribute vec3 aColor; varying vec3 vC;
+      void main(){ vec4 mv = modelViewMatrix*vec4(position,1.0); float px = aSize*uScale/max(0.05,-mv.z); vC = aColor*uAlpha*min(1.0,px*px); gl_PointSize = clamp(px,1.0,${maxPx.toFixed(1)}); gl_Position = projectionMatrix*mv; }`,
+    fragmentShader: 'varying vec3 vC; void main(){ vec2 p = gl_PointCoord*2.0-1.0; float d = dot(p,p); if (d>1.0) discard; gl_FragColor = vec4(vC*exp(-d*4.0), 1.0); }',
+  });
+  const p = new THREE.Points(g, mat); p.frustumCulled = false; scene.add(p);
+  return { p, mat, pos: g.attributes.position.array, size: g.attributes.aSize.array, col: g.attributes.aColor.array, n, g };
+}
+const HALO = spacePoints(SYS.length, 400);
+const HK = { spiral: 1, barred: 1, elliptical: 1, irregular: 0.6, planetary: 1.3, vortex: 0.45, nebula: 0.5, river: 0.2, group: 0.25, cluster: 0.4, web: 0.1, lone: 1.4 };   // 中心那团晕的强弱：大尺度结构几乎没有中心
+// 整片太空：背景星、银河、几个熟悉的星座（北斗、猎户、仙后）挂在很远的天球上；中间距离上几团大星云；远处一粒粒的小星系。
+// 只铺在场景里，镜头不专门去看；方向按镜头后拉途中的视野摆，让它们自然出现在画面里。
+const SKY_R = 20000;
+const STARS = spacePoints(9000, 4), CONST = spacePoints(40, 14), FAR = spacePoints(2600, 10);
+let MW = null; const NEBS = [];
+function buildSky() {
+  const c = pullAt(T.SAY0), f = c.look.clone().sub(c.pos).normalize(), r = f.clone().cross(V(0, 1, 0)).normalize(), u = r.clone().cross(f).normalize();
+  const put = (P, i, dir, R0) => { const p = CEN.clone().addScaledVector(dir, R0); P.pos.set([p.x, p.y, p.z], i * 3); };
+  const px = n => n * SKY_R / 1150;                                    // 天球上要在屏幕上占 n 个像素时的大小
+  for (let i = 0; i < STARS.n; i++) {
+    const d = V(gauss(), gauss(), gauss()).normalize(); put(STARS, i, d, SKY_R);
+    STARS.size[i] = px(1 + 1.6 * Math.pow(Rg(), 3)); const b = 0.25 + 0.8 * Math.pow(Rg(), 2.5), w = Rg(); STARS.col.set([b * lerp(0.8, 1, w), b * 0.9, b * lerp(1, 0.72, w)], i * 3);
+  }
+  // 银河：一条斜着横过天空的带（贴图：密集星点、银心更亮、中间暗尘带），立在远处天球上正对镜头
+  MW = texObj('disc', TEX.mw); MW.geometry = new THREE.PlaneGeometry(2.6 * SKY_R, 0.65 * SKY_R);
+  MW.position.copy(CEN).addScaledVector(f.clone().addScaledVector(u, 0.12).normalize(), SKY_R * 0.9); MW.lookAt(CEN); MW.rotateZ(-0.42);
+  // 星座：大致形状（赤经赤纬换成角度），亮星略大、带颜色（参宿四偏橙、参宿七偏蓝）
+  const DEG = Math.PI / 180, W = [1, 0.95, 0.9], OR = [1, 0.72, 0.5], BL = [0.75, 0.85, 1];
+  const SETS = [
+    [[-0.32, 0.2], [[11.5, 6.75, W], [11.8, 1.38, W], [4.3, -1.31, W], [1.2, 2.03, W], [-4.3, 0.96, W], [-8.6, -0.07, W], [-12, -5.69, BL]]],                                   // 北斗七星
+    [[-0.5, -0.24], [[-4.8, 7.41, OR], [2.7, 6.35, BL], [-1.2, -1.94, BL], [0, -1.2, BL], [1.05, -0.3, BL], [-3, -9.67, BL], [5.4, -8.2, BL], [0.15, 9.93, BL]]],                  // 猎户座
+    [[0.45, 0.33], [[6.4, -0.85, W], [2.4, -3.46, OR], [0.4, 0.72, BL], [-3.2, 0.24, W], [-6.8, 3.67, BL]]],                                                                     // 仙后座
+  ];
+  let k = 0;
+  for (const [[cx, cy], stars] of SETS) for (const [x, y, col] of stars) {
+    const d = f.clone().addScaledVector(r, cx).addScaledVector(u, cy).normalize(), rr = r.clone().addScaledVector(d, -r.dot(d)).normalize(), uu = d.clone().cross(rr).multiplyScalar(-1);
+    put(CONST, k, d.clone().addScaledVector(rr, -x * DEG * 0.9).addScaledVector(uu, y * DEG * 0.9).normalize(), SKY_R);
+    CONST.size[k] = px(5 + 1.5 * Rg()); CONST.col.set(col.map(v => v * 3.2), k * 3); k++;
+  }
+  for (; k < CONST.n; k++) CONST.size[k] = 0;
+  // 大星云：中等距离上几团（猎户、船底、玫瑰、面纱式），避开镜头路线
+  for (let n = 0; n < 7; n++) {
+    let ctr; for (let tries = 0; tries < 50; tries++) { ctr = CEN.clone().add(V(gauss(), gauss() * 0.6, gauss()).normalize().multiplyScalar(500 + 900 * Rg())); const q = pullAt(T.SAY0).pos; if (ctr.distanceTo(q) > 600) break; }
+    const o = texObj('sprite', TEX.nebula[n % 4]); o.position.copy(ctr); o.scale.setScalar(260 + 260 * Rg()); o.material.rotation = Rg() * 6.283; NEBS.push(o);
+  }
+  const sp = (P, i, r0, fl) => { const uu = Rg() * 2 - 1, a = Rg() * 6.283, q = Math.sqrt(1 - uu * uu); P.pos.set([CEN.x + q * Math.cos(a) * r0, uu * r0 * fl, CEN.z + q * Math.sin(a) * r0], i * 3); };
+  for (let i = 0; i < FAR.n; i++) { sp(FAR, i, 1500 + Math.pow(Rg(), 0.6) * 3500, 0.75); FAR.size[i] = 5 + 9 * Rg(); const b = 0.07 + 0.12 * Rg(), w = Rg(); FAR.col.set([b * lerp(0.75, 1, w), b * lerp(0.82, 0.85, w), b * lerp(1, 0.65, w)], i * 3); }
+  for (const P of [STARS, CONST, FAR]) ptsDirty(P);
+}
+
+// ---------- 贴图天体：照真实照片做的星系、星云、星团（贴图在 黑暗森林_星空贴图_v9.js 里生成） ----------
+// 深处的星系、人化成的星系（成形后从光点过渡到贴图）、天上的银河带、中等距离的大星云、后拉途中从镜头旁进画的天体
+const texOf = cv => { const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t; };
+const TEX = {
+  spiral: [texOf(SpaceTex.galaxy('spiral', 21)), texOf(SpaceTex.galaxy('spiral', 22)), texOf(SpaceTex.galaxy('flocculent', 23)), texOf(SpaceTex.galaxy('andromeda', 24))],
+  barred: [texOf(SpaceTex.galaxy('barred', 31)), texOf(SpaceTex.galaxy('barred', 32))],
+  elliptical: [texOf(SpaceTex.galaxy('elliptical', 41)), texOf(SpaceTex.galaxy('elliptical', 42))],
+  irregular: [texOf(SpaceTex.galaxy('irregular', 51)), texOf(SpaceTex.galaxy('irregular', 52))],
+  nebula: [texOf(SpaceTex.nebula('orion', 61)), texOf(SpaceTex.nebula('carina', 62)), texOf(SpaceTex.nebula('rosette', 63)), texOf(SpaceTex.nebula('veil', 64))],
+  cluster: [texOf(SpaceTex.cluster(71))],
+  mw: texOf(SpaceTex.milkyWay(81)),
+};
+const discGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);   // 星系盘：躺在局部 XZ 平面里，法线 +Y（和光点星系同一个朝向约定）
+const addMat = map => ({ map, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, opacity: 0 });
+function texObj(kind, tex) {
+  const o = kind === 'sprite' ? new THREE.Sprite(new THREE.SpriteMaterial(addMat(tex))) : new THREE.Mesh(discGeo, new THREE.MeshBasicMaterial(Object.assign(addMat(tex), { side: THREE.DoubleSide })));
+  o.frustumCulled = false; o.visible = false; scene.add(o); return o;
+}
+const pickTex = (type, k) => { const L = TEX[type] || TEX.spiral; return L[k % L.length]; };
+SYS.forEach((s, i) => {
+  if (s.kind !== 'deep') return;   // 人化成的和楼层里的天体全用光点画
+  s.sprite = s.type === 'nebula';
+  s.obj = texObj(s.sprite ? 'sprite' : 'disc', pickTex(s.type, i));
+  s.size = (s.type === 'elliptical' ? 3.2 : s.sprite ? 3.0 : 2.4) * s.gr;
+  if (s.sprite) s.obj.material.rotation = Rg() * 6.283;
+});
+const _q = new THREE.Quaternion(), _qy = new THREE.Quaternion(), Y1 = V(0, 1, 0);
+// 后拉途中进画的天体：放在镜头经过时的身旁（离路线 0.32 倍的拉远距离），尺度跟着拉远距离一起变大——越往后越是大尺度的星云、星系
+const ENT = T.ENTRIES.map((e, i) => Object.assign({}, e, { i }));
+const BURST = spacePoints(ENT.filter(e => e.kill).length * 1400, 10), burstDir = [];
+for (let i = 0; i < BURST.n; i++) burstDir.push([V(gauss(), gauss(), gauss()).normalize(), 0.2 + Rg() * Rg() * 1.6, Rg()]);
+const KBEAM = ENT.filter(e => e.kill).map(() => { const m = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 8, 1, true).translate(0, 0.5, 0), new THREE.MeshBasicMaterial({ color: 0xcff4ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false })); m.frustumCulled = false; m.visible = false; scene.add(m); return m; });
+const KFLASH = ENT.filter(e => e.kill).map(() => { const s = sprite(flameTex); s.visible = false; return s; });
+// 黑域：一个黑球（中间全黑，边上一圈被弯折的微光），普通混合画在发光物上面，把光吞掉
+const domainTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d'), g = x.createRadialGradient(128, 128, 0, 128, 128, 128);
+  g.addColorStop(0, 'rgba(0,0,0,1)'); g.addColorStop(0.78, 'rgba(0,0,0,0.97)'); g.addColorStop(0.86, 'rgba(70,90,140,0.55)'); g.addColorStop(0.9, 'rgba(150,180,255,0.35)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 256, 256); const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+// 二向箔：一小片白色的箔片慢慢飘过来；碰到后，那团东西塌进一个平面，变成一幅画往外铺开（越铺越大，边缘一圈亮线）
+const foilVS = `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+const foilFS = `uniform sampler2D map; uniform float uR, uA, uS; varying vec2 vUv;
+  void main() { vec2 c = vUv - 0.5; float d = length(c); if (d > uR + 0.012) discard;
+    vec2 q = c / uS; vec4 tx = texture2D(map, q + 0.5) * step(abs(q.x), 0.5) * step(abs(q.y), 0.5);
+    vec3 col = tx.rgb * tx.a * (0.8 + 0.2 * sin(d * 160.0)) * 1.7 + vec3(0.03, 0.035, 0.05) * step(d, uR);
+    col += vec3(0.8, 0.92, 1.0) * smoothstep(0.006, 0.0, abs(d - uR)) * 0.15;
+    gl_FragColor = vec4(col * uA, 1.0); }`;
+function buildEntries() {
+  let ki = 0;
+  for (const e of ENT) {
+    const c = pullAt(e.t), f = c.look.clone().sub(c.pos).normalize(), r = f.clone().cross(Y1).normalize(), u = r.clone().cross(f).normalize(), L = 0.32 * c.pos.distanceTo(c.look), a = e.ang * Math.PI / 180;
+    e.p = c.pos.clone().addScaledVector(r, Math.cos(a) * L).addScaledVector(u, Math.sin(a) * L); e.S = 0.42 * L;
+    const isSpr = /nebula|cluster/.test(e.type);
+    const tex = e.type === 'cluster' ? TEX.cluster[0] : e.type === 'nebula' ? TEX.nebula[0] : e.type === 'nebula2' ? TEX.nebula[1] : e.type === 'andromeda' ? TEX.spiral[3] : pickTex(e.type, e.i);
+    e.obj = texObj(isSpr ? 'sprite' : 'disc', tex); e.sprite = isSpr;
+    e.size = e.S * (isSpr ? 2.8 : e.type === 'andromeda' ? 3.2 : e.type === 'elliptical' ? 3.4 : 2.5);
+    if (!isSpr) {   // 盘大致朝着镜头、再斜一个角度（仙女座斜得最厉害）
+      const tilt = e.type === 'andromeda' ? 1.25 : 0.5 + 0.5 * Rg(), n = f.clone().multiplyScalar(-1).applyAxisAngle(r, tilt).applyAxisAngle(f, Rg() * 6.283);
+      e.q = new THREE.Quaternion().setFromUnitVectors(Y1, n);
+    } else e.obj.material.rotation = Rg() * 6.283;
+    if (e.kill) {   // 开火的：击中那一刻画面里离它不太近、也不太远的一个星系
+      e.ki = ki++; const cam2 = new THREE.PerspectiveCamera(50, W / H, 0.5, 30000), ck = pullAt(e.kill); cam2.position.copy(ck.pos); cam2.lookAt(ck.look); cam2.updateMatrixWorld(); cam2.updateProjectionMatrix();
+      const ep = e.p.clone().project(cam2); let best = null, bd = 1e9;
+      for (const s of SYS) {
+        if (s.die < e.kill + 1) continue;
+        const sp = sysPos(s, e.kill).clone(), q = sp.clone().project(cam2); if (q.z > 1 || Math.abs(q.x) > 0.85 || Math.abs(q.y) > 0.8) continue;
+        const sd = Math.hypot((q.x - ep.x) * 1.78, q.y - ep.y); if (sd < 0.35) continue;
+        const sc = Math.abs(sd - 0.8) + sp.distanceTo(ck.pos) / 3000; if (sc < bd) { bd = sc; best = s; }
+      }
+      e.from = best;
+      if (e.weapon === 'domain') {
+        e.dark = new THREE.Sprite(new THREE.SpriteMaterial({ map: domainTex, transparent: true, depthWrite: false, fog: false })); e.dark.renderOrder = 10; e.dark.frustumCulled = false; e.dark.visible = false; scene.add(e.dark);
+      }
+      if (e.weapon === 'foil') {
+        const fk = ck.look.clone().sub(ck.pos).normalize(), rk = fk.clone().cross(Y1).normalize(), uk = rk.clone().cross(fk);
+        e.foilFrom = e.p.clone().addScaledVector(rk, -e.S * 2.6).addScaledVector(uk, e.S * 1.6).addScaledVector(fk, -e.S * 0.5);   // 从画面里不远处慢慢飘进来，看得见
+        const n = fk.clone().multiplyScalar(-1).applyAxisAngle(rk, 1.05);   // 画是一个斜着的平面，看得出是"一张纸"
+        e.sheet = new THREE.Mesh(discGeo, new THREE.ShaderMaterial({ uniforms: { map: { value: e.obj.material.map }, uR: { value: 0 }, uA: { value: 0 }, uS: { value: 0.25 } }, vertexShader: foilVS, fragmentShader: foilFS,
+          transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
+        e.sheet.quaternion.setFromUnitVectors(Y1, n); e.sheet.frustumCulled = false; e.sheet.visible = false; scene.add(e.sheet);
+        e.flake = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: 0xf4f8ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, side: THREE.DoubleSide }));
+        e.flake.frustumCulled = false; e.flake.visible = false; scene.add(e.flake); e.flakeGlow = sprite(flashTex); e.flakeGlow.visible = false;
+      }
+      if (e.weapon === 'blind') { const fk = ck.look.clone().sub(ck.pos).normalize(), rk = fk.clone().cross(Y1).normalize(), uk = rk.clone().cross(fk);   // 从画面另一侧的画外射来，看不见是谁
+        e.blindFrom = e.p.clone().add(rk.multiplyScalar(-Math.cos(e.ang * Math.PI / 180)).add(uk.multiplyScalar(-Math.sin(e.ang * Math.PI / 180) + 0.3)).add(fk.multiplyScalar(0.8)).normalize().multiplyScalar(e.S * 40)); }
+    }
+  }
+}
+// 后拉途中经过的战场：镜头从它上方擦过去。几十个文明（一团团光点 + 亮核）挤在一起互射，光束飞过去、命中一闪，接连有被打爆的
+const WARN = D.WAR.n, WPTS = 360, WCOL = [[0.6, 0.9, 1], [1, 0.82, 0.5], [1, 0.45, 0.32], [0.8, 0.6, 1], [0.85, 0.95, 1]];
+const WCLOUD = spacePoints(WARN * WPTS, 10), WBURST = spacePoints(D.WAR.shots.filter(w => w.kill).length * 500, 10);
+const WCORE = [...Array(WARN)].map(() => { const s = sprite(flashTex); s.visible = false; return s; });
+const WHIT = [...Array(28)].map(() => { const s = sprite(flashTex); s.visible = false; return s; });
+const WHEAD = [...Array(40)].map(() => { const s = sprite(flashTex); s.visible = false; return s; });
+const WBIG = D.WAR.shots.filter(w => w.kill).map(() => { const s = sprite(flameTex); s.visible = false; return s; });
+const WROD = [...Array(48)].map(() => { const m = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 6, 1, true).translate(0, 0.5, 0), new THREE.MeshBasicMaterial({ transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false })); m.frustumCulled = false; m.visible = false; scene.add(m); return m; });
+const NWB = 64, wbGeo = new THREE.BufferGeometry(), wbPos = new Float32Array(NWB * 6), wbCol = new Float32Array(NWB * 6);
+wbGeo.setAttribute('position', new THREE.BufferAttribute(wbPos, 3)); wbGeo.setAttribute('color', new THREE.BufferAttribute(wbCol, 3));
+const warBeams = new THREE.LineSegments(wbGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false })); warBeams.frustumCulled = false; scene.add(warBeams);
+const WN = [], wcl = [], wbd = [];
+function buildWar() {
+  const Rw = rng(31337), c = pullAt(T.WAR0 + 0.3), f = c.look.clone().sub(c.pos).normalize(), r = f.clone().cross(Y1).normalize(), u = r.clone().cross(f).normalize(), L = c.pos.distanceTo(c.look);
+  const C0 = c.pos.clone().addScaledVector(u, -0.14 * L).addScaledVector(f, 0.5 * L).addScaledVector(r, 0.02 * L), RB = 0.75 * L;   // 更靠画面中间、铺得更开
+  const camPath = []; for (let tt = T.WAR0 - 0.5; tt < T.WAR1 + 1; tt += 0.1) camPath.push(pullAt(tt).pos);
+  for (let i = 0; i < WARN; i++) {
+    let p; for (let k = 0; k < 60; k++) { p = C0.clone().addScaledVector(r, gauss() * RB * 0.6).addScaledVector(u, gauss() * RB * 0.28).addScaledVector(f, gauss() * RB * 0.5); if (camPath.every(q => q.distanceTo(p) > 0.1 * L) && WN.every(n => n.p.distanceTo(p) > 0.07 * L)) break; }
+    WN.push({ p, c: WCOL[Math.floor(Rw() * WCOL.length)], sz: 0.032 * L * (0.6 + Rw() * 0.9), die: 1e9 });
+    for (let j = 0; j < WPTS; j++) wcl.push([gauss() * 0.02 * L, gauss() * 0.011 * L, gauss() * 0.02 * L, Rw()]);
+  }
+  D.WAR.shots.forEach(w => { if (w.kill) WN[w.b].die = Math.min(WN[w.b].die, w.t + 0.18); });
+  for (let i = 0; i < WBURST.n; i++) wbd.push([V(gauss(), gauss(), gauss()).normalize(), 0.2 + Rw() * Rw() * 1.6, Rw()]);
+  WN.L = L;
+}
+function warRender(t, dk) {
+  const on = t > T.WAR0 - 0.8 && t < T.DARK0 && dk > 0.01, L = WN.L; warBeams.visible = WCLOUD.p.visible = on;
+  if (!on) { for (const g of [WCORE, WHIT, WHEAD, WBIG, WROD]) g.forEach(s => s.visible = false); WBURST.p.visible = false; return; }
+  const app = sstep(T.WAR0 - 0.8, T.WAR0 - 0.1, t) * dk * (1 - 0.5 * sstep(T.WAR1, T.WAR1 + 2, t));
+  WN.forEach((n, i) => {
+    const dt = t - n.die, a = app * (dt > 0 ? Math.max(0, 1 - dt / 0.25) : 1) * (0.85 + 0.15 * Math.sin(t * 7 + i));
+    const cs = WCORE[i]; cs.visible = a > 0.01; if (cs.visible) { cs.position.copy(n.p); cs.scale.setScalar(n.sz); cs.material.color.setRGB(...n.c); cs.material.opacity = a; }
+    for (let j = 0; j < WPTS; j++) { const k = i * WPTS + j, o = wcl[k], sw = t * (0.3 + o[3]) + o[3] * 6;
+      WCLOUD.pos.set([n.p.x + o[0] * Math.cos(sw) - o[2] * Math.sin(sw), n.p.y + o[1], n.p.z + o[0] * Math.sin(sw) + o[2] * Math.cos(sw)], k * 3); WCLOUD.size[k] = 0.0035 * L;
+      const b = a * (0.35 + 0.65 * o[3]); WCLOUD.col.set([b * n.c[0], b * n.c[1], b * n.c[2]], k * 3); }
+  });
+  WCLOUD.mat.uniforms.uAlpha.value = 1; ptsDirty(WCLOUD);
+  let nb = 0, nh = 0, ni = 0, bi = 0, anyB = false;
+  D.WAR.shots.forEach(w => {
+    const dt = t - w.t, A0 = WN[w.a].p, B0 = WN[w.b].p, col = WN[w.a].c;
+    if (w.kill) {   // 被打爆：一大团火光 + 往外炸散的碎片
+      const big = WBIG[bi], dd = dt - 0.18, n0 = bi * 500; bi++;
+      big.visible = dd > 0 && dd < 1.6; if (big.visible) { big.position.copy(B0); big.scale.setScalar(0.16 * L * (Math.exp(-dd / 0.25) + 0.35 * Math.exp(-dd / 0.8))); big.material.opacity = dk; }
+      const bo = dd > 0 && dd < 2.4; anyB = anyB || bo;
+      for (let i = 0; i < 500; i++) { const j = n0 + i, [d, sp, ph] = wbd[j]; if (!bo) { WBURST.size[j] = 0; continue; }
+        const rr = 0.13 * L * sp * (1 - Math.exp(-dd * 2)); WBURST.pos.set([B0.x + d.x * rr, B0.y + d.y * rr, B0.z + d.z * rr], j * 3); WBURST.size[j] = 0.004 * L;
+        const b = 1.6 * Math.exp(-dd / (0.4 + ph)) * dk, cc = ph < 0.5 ? [1, 0.8, 0.55] : WN[w.b].c; WBURST.col.set([b * cc[0], b * cc[1], b * cc[2]], j * 3); }
+    }
+    if (dt < 0 || dt > 0.45 || t > WN[w.a].die) return;
+    const k1 = Math.min(1, dt / 0.18), k0 = Math.max(0, k1 - 0.45) + (dt > 0.18 ? (dt - 0.18) / 0.27 * (1 - Math.max(0, k1 - 0.45)) : 0), la = dk * (dt < 0.18 ? 1 : 1 - (dt - 0.18) / 0.27);
+    if (nb < WROD.length) { const m = WROD[nb], P0 = A0.clone().lerp(B0, k0), P1 = A0.clone().lerp(B0, k1), d = P1.clone().sub(P0); m.visible = d.length() > 0.01;
+      if (m.visible) { m.position.copy(P0); m.quaternion.setFromUnitVectors(Y1, d.clone().normalize()); const wd = 0.0022 * L; m.scale.set(wd, d.length(), wd); m.material.color.setRGB(col[0] * 0.9 + 0.1, col[1] * 0.9 + 0.1, col[2] * 0.9 + 0.1); m.material.opacity = la; } }
+    if (nb < NWB) { wbPos.set([lerp(A0.x, B0.x, k0), lerp(A0.y, B0.y, k0), lerp(A0.z, B0.z, k0), lerp(A0.x, B0.x, k1), lerp(A0.y, B0.y, k1), lerp(A0.z, B0.z, k1)], nb * 6);
+      wbCol.set([0.2 * la * col[0], 0.2 * la * col[1], 0.2 * la * col[2], la * col[0], la * col[1], la * col[2]], nb * 6); nb++; }
+    if (dt < 0.18 && nh < WHEAD.length) { const s = WHEAD[nh++]; s.visible = true; s.position.copy(A0).lerp(B0, k1); s.scale.setScalar(0.02 * L); s.material.color.setRGB(...col); s.material.opacity = dk; }
+    if (dt > 0.18 && ni < WHIT.length) { const s = WHIT[ni++], h = dt - 0.18; s.visible = true; s.position.copy(B0); s.scale.setScalar(0.06 * L * Math.exp(-h / 0.12)); s.material.opacity = dk; }
+  });
+  for (let k = nb; k < NWB; k++) { wbPos.fill(0, k * 6, k * 6 + 6); wbCol.fill(0, k * 6, k * 6 + 6); }
+  for (let k = nb; k < WROD.length; k++) WROD[k].visible = false;
+  wbGeo.attributes.position.needsUpdate = wbGeo.attributes.color.needsUpdate = true;
+  for (; nh < WHEAD.length; nh++) WHEAD[nh].visible = false; for (; ni < WHIT.length; ni++) WHIT[ni].visible = false;
+  WBURST.p.visible = anyB; if (anyB) { WBURST.mat.uniforms.uAlpha.value = 1; ptsDirty(WBURST); }
+}
+function entObjRender(t, dk) {
+  for (const e of ENT) {
+    let a = sstep(e.t - 0.6, e.t, t), sc = 1, red = 0;
+    if (e.kill && t > e.kill) { const dt = t - e.kill;
+      if (e.weapon === 'domain') { red = sstep(0, 0.7, dt); sc = 1 - 0.18 * sstep(0, 1.2, dt); a *= 1 - 0.5 * sstep(0.6, 2.5, dt); }   // 光速被降低：光变红、往里缩，被黑球吞掉
+      else if (e.weapon === 'foil') { a *= 1 - sstep(0.05, 0.9, dt); sc = 1 - 0.3 * sstep(0, 0.9, dt); }                                 // 塌进平面里
+      else { a *= (1 - sstep(0.05, 1.3, dt)) + 1.5 * Math.exp(-dt / 0.15); sc = 1 + 0.9 * sstep(0, 1.3, dt); } }
+    e.obj.visible = a * dk > 0.003; if (!e.obj.visible) continue;
+    e.obj.position.copy(e.p); e.obj.material.opacity = 0.95 * a * dk; e.obj.material.color.setRGB(1, 1 - 0.65 * red, 1 - 0.75 * red);
+    if (e.sprite) e.obj.scale.setScalar(e.size * sc); else { e.obj.quaternion.copy(e.q).multiply(_qy.setFromAxisAngle(Y1, 0.05 * t)); e.obj.scale.setScalar(e.size * sc); }
+  }
+  // 击中：一道光束从别的星系射来 → 一闪 → 整团往外炸散
+  let anyB = false;
+  for (const e of ENT) {
+    if (!e.kill) continue; const bm = KBEAM[e.ki], fl = KFLASH[e.ki], dt = t - e.kill;
+    if (e.weapon === 'domain') {
+      e.dark.visible = dt > 0 && dk > 0.01; if (e.dark.visible) { e.dark.position.copy(e.p); e.dark.scale.setScalar(e.size * 0.95 * ease3(dt / 1.1) * (1 + 0.04 * Math.sin(dt * 3))); e.dark.material.opacity = dk * (1 - sstep(2.2, 3.6, dt)); }   // 黑球留一会儿，在恒星系进画前淡掉
+      bm.visible = fl.visible = false; continue;
+    }
+    if (e.weapon === 'foil') {
+      const fa = t - (e.kill - 1.6); e.flake.visible = e.flakeGlow.visible = fa > 0 && dt < 0.08;
+      if (e.flake.visible) { const p = e.foilFrom.clone().lerp(e.p, clamp(fa / 1.6, 0, 1)); e.flake.position.copy(p); e.flake.lookAt(camera.position); e.flake.rotateZ(t * 2.2); e.flake.scale.setScalar(e.S * 0.05); e.flake.material.opacity = sstep(0, 0.3, fa) * dk;
+        e.flakeGlow.position.copy(p); e.flakeGlow.scale.setScalar(e.S * 0.22); e.flakeGlow.material.opacity = 0.6 * sstep(0, 0.3, fa) * dk; }
+      e.sheet.visible = dt > 0 && dk > 0.01;
+      if (e.sheet.visible) { const u = e.sheet.material.uniforms; e.sheet.position.copy(e.p); e.sheet.scale.setScalar(e.size * 5); u.uR.value = 0.5 * (1 - Math.exp(-dt / 1.6)); u.uS.value = 0.2 + 0.55 * (1 - Math.exp(-dt / 1.4)); u.uA.value = sstep(0, 0.25, dt) * (1 - sstep(1.6, 3.4, dt)) * dk; }   // 铺开后慢慢淡掉
+      fl.visible = dt > 0 && dt < 0.6; if (fl.visible) { fl.position.copy(e.p); fl.scale.setScalar(e.S * 0.6 * Math.exp(-dt / 0.15)); fl.material.opacity = 0.7 * dk; }
+      bm.visible = false; continue;
+    }
+    const from = e.weapon === 'blind' ? e.blindFrom : e.from ? sysPos(e.from, t).clone() : e.p.clone().add(V(-3, 1, -2).multiplyScalar(e.S * 3));
+    const bt0 = t - (e.kill - 0.3); bm.visible = bt0 > 0 && dt < 0.35;
+    if (bm.visible) { const k0 = Math.max(0, Math.min(1, bt0 / 0.3) - 0.5), k1 = Math.min(1, bt0 / 0.3), A = from.clone().lerp(e.p, k0), Bp = from.clone().lerp(e.p, k1), d = Bp.clone().sub(A);
+      bm.position.copy(A); bm.quaternion.setFromUnitVectors(Y1, d.clone().normalize()); const w = (e.weapon === 'blind' ? 0.035 : 0.012) * e.S; bm.scale.set(w, Math.max(0.01, d.length()), w); bm.material.opacity = (dt > 0 ? 1 - dt / 0.35 : 1) * dk; }
+    fl.visible = dt > 0 && dt < 2; if (fl.visible) { fl.position.copy(e.p); fl.scale.setScalar(e.S * (e.weapon === 'blind' ? 1.8 : 1) * (1.1 * Math.exp(-dt / 0.2) + 0.4 * Math.exp(-dt / 0.9))); fl.material.opacity = 0.8 * dk; }
+    const n0 = e.ki * 1400, on = dt > 0 && dt < 3.5; anyB = anyB || on;
+    for (let i = 0; i < 1400; i++) {
+      const j = n0 + i, [d, sp, ph] = burstDir[j];
+      if (!on) { BURST.size[j] = 0; continue; }
+      const rr = e.S * (0.15 + sp * 2.4 * (1 - Math.exp(-dt * 1.8)));
+      BURST.pos.set([e.p.x + d.x * rr, e.p.y + d.y * rr, e.p.z + d.z * rr], j * 3); BURST.size[j] = e.S * 0.02 * (0.5 + ph);
+      const b = Math.exp(-dt / (0.6 + ph)) * 1.4, warm = /nebula/.test(e.type) ? [1, 0.45, 0.55] : ph < 0.5 ? [1, 0.85, 0.65] : [0.7, 0.82, 1]; BURST.col.set([b * warm[0], b * warm[1], b * warm[2]], j * 3);
+    }
+  }
+  BURST.p.visible = anyB; if (anyB) ptsDirty(BURST);
+}
+
+// 广播的恒星：镜头后拉时从镜头旁边经过，然后出现在画面里、离镜头不远。向外一圈圈发出波纹，中间“有人吗？”由光点组成，随波纹往外扩散
+const STAR = V(0, 0, 0), BCAST = {};
+const starCore = sprite(flashTex), starHalo = sprite(flameTex); starCore.material.color.set(0xfff1dc); starHalo.material.color.set(0xffd9a8);
+const CORONA = spacePoints(500, 30), corona = [];
+for (let i = 0; i < CORONA.n; i++) corona.push([V(gauss(), gauss(), gauss()).normalize(), Rg(), 0.5 + Rg()]);
+const RIPPLES = [0, 1, 2, 3, 4, 5, 6].map(i => { const m = new THREE.Mesh(new THREE.RingGeometry(0.985, 1, 160), new THREE.MeshBasicMaterial({ color: 0xbfe6ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, side: THREE.DoubleSide })); scene.add(m); return { m, t0: T.BROAD0 + i * 0.42 }; });
+const SAY = [];
+{
+  const cv = Object.assign(document.createElement('canvas'), { width: 640, height: 200 }), x = cv.getContext('2d');
+  x.fillStyle = '#fff'; x.font = `800 150px ${SANS}`; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText('有人吗？', 320, 104);
+  const d = x.getImageData(0, 0, 640, 200).data, Rt = rng(7);
+  for (let y = 0; y < 200; y += 2) for (let xx = 0; xx < 640; xx += 2) if (d[(y * 640 + xx) * 4 + 3] > 120) SAY.push([(xx - 320 + (Rt() - 0.5) * 2.4) / 320, -(y - 100 + (Rt() - 0.5) * 2.4) / 320, Rt()]);
+}
+const SAYP = spacePoints(SAY.length, 8);
+// 像太阳系：太阳 + 六颗行星（第三颗是蓝色的），淡淡的轨道线；广播借太阳放大发出去
+const PLANETS = [[7, 0xc8b8a8, 0.55], [10, 0xf2d6a8, 0.8], [13.5, 0x6fb4ff, 0.9], [17, 0xff9068, 0.65], [24, 0xead0a0, 1.7], [31, 0xf2e4b8, 1.35]].map(([r, col, sz], i) => {
+  const sp = sprite(flashTex); sp.material.color.set(col); sp.visible = false;
+  const pts = []; for (let k = 0; k <= 160; k++) { const a = k / 160 * 6.2832; pts.push(new THREE.Vector3(Math.cos(a), 0, Math.sin(a))); }
+  const orbit = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0x9fb8e0, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+  orbit.frustumCulled = false; orbit.visible = false; scene.add(orbit);
+  return { r, sz, sp, orbit, ph: i * 2.1 + 0.7, w: 0.5 * Math.pow(7 / r, 1.5) };
+});
+const ORB = { e1: V(1, 0, 0), e2: V(0, 0, 1), q: new THREE.Quaternion() };
+// ---------- 三体星系：后拉途中从镜头左侧擦过，之后不远不近地留在画面里几秒。
+// 三颗太阳的运动是真的按万有引力一步步算出来的（毕达哥拉斯三体问题：质量 3、4、5 的三颗星从静止开始互相吸引，公认的混沌运动——
+// 反复近距离擦身、被甩开、两两临时绕转又被第三颗拆散，毫无规律）。再加一颗没有质量的行星（三体人的星球），被三颗太阳拽来甩去，最后被甩出去。
+// 开场时整段预先积分好（蛙跳法、步长 2e-5、带一点软化），渲染时按时间查表插值，画面仍是 t 的纯函数 ----------
+const TRI = { suns: [], trails: [] }, TRI_COL = [0xfff1d6, 0xffa860, 0xb8d4ff], TRI_NTR = 1500, TRI_K = 0.01, TRI_RATE = 5.0, TRI_S0 = 1.5, TRI_TAIL = 1.7;
+const TRI_SIM = (() => {
+  const m = [3, 4, 5], p = [[1, 3, 0.25], [-2, -1, -0.2], [1, -1, 0.05]], v = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], tp = [-1.65, -1, 0], tv = [0, Math.sqrt(4 / 0.35), 0.4];
+  const eps2 = 0.01, dt = 2e-5, every = Math.round(TRI_K / dt), out = [];
+  const acc = q => { const a = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) if (i !== j) { const d0 = q[j][0] - q[i][0], d1 = q[j][1] - q[i][1], d2 = q[j][2] - q[i][2], r2 = d0 * d0 + d1 * d1 + d2 * d2 + eps2, f = m[j] / (r2 * Math.sqrt(r2)); a[i][0] += f * d0; a[i][1] += f * d1; a[i][2] += f * d2; } return a; };
+  const accP = (q, x) => { const a = [0, 0, 0]; for (let j = 0; j < 3; j++) { const d0 = q[j][0] - x[0], d1 = q[j][1] - x[1], d2 = q[j][2] - x[2], r2 = d0 * d0 + d1 * d1 + d2 * d2 + eps2, f = m[j] / (r2 * Math.sqrt(r2)); a[0] += f * d0; a[1] += f * d1; a[2] += f * d2; } return a; };
+  let a = acc(p), ap = accP(p, tp);
+  for (let s = 0; s * dt < 30; s++) {
+    if (s % every === 0) out.push([...p[0], ...p[1], ...p[2], ...tp]);
+    for (let i = 0; i < 3; i++) for (let k = 0; k < 3; k++) { v[i][k] += 0.5 * dt * a[i][k]; p[i][k] += dt * v[i][k]; }
+    for (let k = 0; k < 3; k++) { tv[k] += 0.5 * dt * ap[k]; tp[k] += dt * tv[k]; }
+    a = acc(p); ap = accP(p, tp);
+    for (let i = 0; i < 3; i++) for (let k = 0; k < 3; k++) v[i][k] += 0.5 * dt * a[i][k];
+    for (let k = 0; k < 3; k++) tv[k] += 0.5 * dt * ap[k];
+  }
+  return out;
+})();
+function triSample(j, t) {   // 第 j 个天体（0–2 太阳，3 行星）在画面时间 t 的位置（轨道单位，约 ±1）
+  const st = clamp(TRI_S0 + (t - T.TRI_PASS) * TRI_RATE, 0, 29.9) / TRI_K, i0 = Math.floor(st), f = st - i0, A = TRI_SIM[i0], B = TRI_SIM[i0 + 1];
+  return [0, 1, 2].map(k => lerp(A[j * 3 + k], B[j * 3 + k], f) / 2.6);
+}
+function triLocal(i, t) { return triSample(i, t); }
+function triPlanet(t) { return triSample(3, t); }
+function buildTri() {
+  const c = pullAt(T.TRI_PASS), f = c.look.clone().sub(c.pos).normalize(), r = f.clone().cross(Y1).normalize(), u = r.clone().cross(f).normalize(), D0 = c.pos.distanceTo(c.look), L = 0.22 * D0, a = 182 * Math.PI / 180;
+  TRI.p = c.pos.clone().addScaledVector(r, Math.cos(a) * L).addScaledVector(u, Math.sin(a) * L); TRI.S = 0.18 * D0;
+  const n = f.clone().multiplyScalar(-1).applyAxisAngle(r, 0.75);   // 轨道平面大致朝镜头、斜一点
+  TRI.e1 = r.clone().applyAxisAngle(f, 0.35); TRI.e2 = n.clone().cross(TRI.e1).normalize(); TRI.n = n;
+  for (let i = 0; i < 3; i++) {
+    const core = sprite(flashTex), halo = sprite(i === 2 ? cyanTex : flameTex);   // 第三颗是偏蓝的太阳 core.material.color.set(TRI_COL[i]); halo.material.color.set(TRI_COL[i]); core.visible = halo.visible = false;
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(TRI_NTR * 3), 3)); g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(TRI_NTR * 3), 3));
+    const line = new THREE.Line(g, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false })); line.frustumCulled = false; line.visible = false; scene.add(line);
+    TRI.suns.push({ core, halo, col: new THREE.Color(TRI_COL[i]) }); TRI.trails.push(line);
+  }
+  TRI.tr = makePoints(4 * TRI_NTR);   // 第 4 条是三体行星的尾巴
+    // 轨迹尾巴用一串光点画（比 1 像素的线粗、亮，手机上看得见乱绕的路线）
+  TRI.planet = sprite(flashTex); TRI.planet.material.color.set(0x7fe0ff); TRI.planet.visible = false;
+  TRI.plHalo = sprite(cyanTex); TRI.plHalo.material.color.set(0x5fc8ff); TRI.plHalo.visible = false;   // 三体人的星球：比太阳小、偏青蓝，带一圈冷光，手机上认得出
+}
+function triWorld(l) { return TRI.p.clone().addScaledVector(TRI.e1, l[0] * TRI.S).addScaledVector(TRI.e2, l[1] * TRI.S).addScaledVector(TRI.n, l[2] * TRI.S); }
+function triRender(t, dk) {
+  const a = sstep(T.TRI_PASS + 0.1, T.TRI_PASS + 0.7, t) * (1 - sstep(T.TRI_PASS + 3.4, T.TRI_PASS + 4.4, t)) * dk, on = a > 0.003;
+  TRI.suns.forEach((s, i) => {
+    s.core.visible = s.halo.visible = TRI.trails[i].visible = on; if (!on) return;
+    const p = triWorld(triLocal(i, t)), fl = 1 + 0.12 * Math.sin(t * 13 + i * 2);
+    s.core.position.copy(p); s.core.scale.setScalar(0.16 * TRI.S * fl); s.core.material.opacity = a;
+    s.halo.position.copy(p); s.halo.scale.setScalar(0.55 * TRI.S * fl); s.halo.material.opacity = 0.55 * a;
+    TRI.trails[i].visible = false;
+    for (let k = 0; k < TRI_NTR; k++) { const q = k / (TRI_NTR - 1), w = triWorld(triLocal(i, t - TRI_TAIL * (1 - q))), b = (0.15 + 0.85 * q * q) * 0.9 * a, j = (i * TRI_NTR + k) * 3;
+      TRI.tr.pos[j] = w.x; TRI.tr.pos[j + 1] = w.y; TRI.tr.pos[j + 2] = w.z; TRI.tr.size[i * TRI_NTR + k] = 0.018 * TRI.S * (0.5 + 0.5 * q);
+      TRI.tr.col[j] = s.col.r * b; TRI.tr.col[j + 1] = s.col.g * b; TRI.tr.col[j + 2] = s.col.b * b; }
+  });
+  TRI.tr.p.visible = on; if (on) { setPtsScale(TRI.tr, FX_FOV); ptsDirty(TRI.tr); }
+  const pl = triPlanet(t), far = 1 - sstep(1.5, 2.0, Math.hypot(pl[0], pl[1], pl[2]));   // 被甩远时暗下去，被拉回来再亮起
+  TRI.planet.visible = TRI.plHalo.visible = on && far > 0.01;
+  if (TRI.planet.visible) { const w = triWorld(pl); TRI.planet.position.copy(w); TRI.planet.scale.setScalar(0.1 * TRI.S); TRI.planet.material.opacity = a * far;
+    TRI.plHalo.position.copy(w); TRI.plHalo.scale.setScalar(0.26 * TRI.S); TRI.plHalo.material.opacity = 0.6 * a * far; }
+  const pc = new THREE.Color(0x7fe0ff);   // 行星尾巴短一些、甩远的那段淡掉，免得一条长直线横穿画面
+  for (let k = 0; k < TRI_NTR; k++) { const q = k / (TRI_NTR - 1), lp = triPlanet(t - 0.6 * (1 - q)), w = triWorld(lp), b = (0.15 + 0.85 * q * q) * 0.75 * a * far * (1 - sstep(1.2, 1.8, Math.hypot(lp[0], lp[1], lp[2]))), j = (3 * TRI_NTR + k) * 3;
+    TRI.tr.pos[j] = w.x; TRI.tr.pos[j + 1] = w.y; TRI.tr.pos[j + 2] = w.z; TRI.tr.size[3 * TRI_NTR + k] = 0.014 * TRI.S * (0.5 + 0.5 * q);
+    TRI.tr.col[j] = pc.r * b; TRI.tr.col[j + 1] = pc.g * b; TRI.tr.col[j + 2] = pc.b * b; }
+  if (on) ptsDirty(TRI.tr);
+}
+function buildStar() {
+  const c = pullAt(T.STAR_PASS), f = c.look.clone().sub(c.pos).normalize(), r = f.clone().cross(V(0, 1, 0)).normalize(), u = r.clone().cross(f).normalize();
+  STAR.copy(c.pos).addScaledVector(r, 20).addScaledVector(u, -12);
+  const n = u.clone().multiplyScalar(Math.cos(0.5)).addScaledVector(f, -Math.sin(0.5)).normalize();   // 轨道面朝镜头斜着，看得出一圈圈椭圆
+  ORB.e1.copy(r); ORB.e2.crossVectors(n, r).normalize(); ORB.q.setFromUnitVectors(Y1, n);
+  const q = pullAt(T.PHOTOID0); BCAST.from = STAR.clone().add(q.look.clone().sub(q.pos).normalize().multiplyScalar(80)).addScaledVector(r, -150).addScaledVector(u, 90);   // 光粒从画面左上的黑暗深处飞来
+}
+// 光束：太空里的连锁 + 拉远后星系之间的互射
+const NBEAM = 64;
+const beamGeo = new THREE.BufferGeometry(); const beamPos = new Float32Array(NBEAM * 6), beamCol = new Float32Array(NBEAM * 6);
+beamGeo.setAttribute('position', new THREE.BufferAttribute(beamPos, 3)); beamGeo.setAttribute('color', new THREE.BufferAttribute(beamCol, 3));
+const spaceBeams = new THREE.LineSegments(beamGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+spaceBeams.frustumCulled = false; scene.add(spaceBeams);
+const sysById = {}; SYS.forEach(s => sysById[s.id] = s);
+const LANCES = [0, 1, 2, 3].map(() => {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 8, 1, true).translate(0, 0.5, 0), new THREE.MeshBasicMaterial({ color: 0xd8f6ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false })); m.frustumCulled = false; scene.add(m);
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.96, 1, 96), new THREE.MeshBasicMaterial({ color: 0x9fd8ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, side: THREE.DoubleSide })); ring.frustumCulled = false; scene.add(ring);
+  return { m, ring, head: sprite(flashTex), fl: sprite(flameTex) };
+});
+const BOOM = makePoints(3000), boomDir = [];
+for (let i = 0; i < BOOM.n; i++) { const u = R() * 2 - 1, a = R() * 6.28, s = Math.sqrt(1 - u * u); boomDir.push([s * Math.cos(a), u * 0.6, s * Math.sin(a), 0.3 + R() * R() * 1.4, R()]); }
+const photoid = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 1, 6, 1, true).translate(0, -0.5, 0), new THREE.MeshBasicMaterial({ color: 0xeaf6ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+scene.add(photoid);
+const photoidHead = sprite(flashTex), boomFlash = sprite(flameTex);
+const ringMesh = new THREE.Mesh(new THREE.RingGeometry(0.96, 1, 96), new THREE.MeshBasicMaterial({ color: 0xffd2a0, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, side: THREE.DoubleSide }));
+scene.add(ringMesh);
+
+// ---------- 各角色在 t 时刻的状态 ----------
+const ease3 = k => 1 - Math.pow(1 - clamp(k, 0, 1), 3);
+const fallOf = (t0, t, dur) => clamp((t - t0) / (dur || 0.75), 0, 1);
+// 谁在什么时候开过枪：开枪后上身和枪口往后一顶
+const FIRE_T = { B: [T.B_SHOOT], C: [T.KID_SHOOT] }; for (const x of D.SHOTS) if (!x.space) (FIRE_T[x.from] = FIRE_T[x.from] || []).push(x.t);
+const recoilOf = (id, t) => { let r = 0; for (const ft of FIRE_T[id] || []) { const dt = t - ft; if (dt > 0 && dt < 0.6) r = Math.max(r, (1 - Math.exp(-dt / 0.015)) * Math.exp(-dt / 0.12)); } return r; };
+// 中枪往子弹飞去的方向倒（林子里的连锁：开枪的人 → 被打的人）
+const posXZ = id => { if (id === 'C') return [D.DUEL_C[0], D.DUEL_C[2]]; const h = D.HUNTERS.find(x => x.id === id); return [h.x, h.z]; };
+function fallDirOf(id) { const s = D.SHOTS.find(x => !x.space && x.to === id); if (!s) return null; const a = posXZ(s.from), b = posXZ(id), l = Math.hypot(b[0] - a[0], b[1] - a[1]); return [(b[0] - a[0]) / l, (b[1] - a[1]) / l]; }
+function stateA(t) {
+  const z = kfl(D.A_Z, t), walk = moving(D.A_Z, t) ? 1 : 0;
+  const s = { x: 0, z, ph: z / D.STRIDE * Math.PI, walk: walk * (t < T.STOP ? 1 - sstep(T.STOP0, T.STOP, t) : 1) };
+  if (t < T.CUT_CLEARING) {
+    const drop = sstep(T.DROP, T.DROP + 0.3, t);
+    Object.assign(s, { crouch: lerp(0.32, 1.25, drop), aim: lerp(0.15, 0.45, sstep(T.TORCH_ON + 0.2, T.TORCH_ON + 0.8, t)) + 0.1 * drop,
+      yaw: A_FACE * sstep(T.TORCH_ON + 0.35, T.TORCH_ON + 1.4, t), headYaw: 0.7 * sstep(T.TORCH_ON + 0.1, T.TORCH_ON + 0.35, t) * (1 - sstep(T.TORCH_ON + 0.6, T.TORCH_ON + 1.4, t)) });
+  } else {
+    const run = moving(D.A_Z, t) ? 1 : 0; s.ph = s.z / D.RUN_STRIDE * Math.PI; s.walk = 1.45 * run;
+    // 发现 B：猛地刹住、头一抬，紧接着 0.15 秒把枪端平，人随之直起来
+    Object.assign(s, { crouch: kfs([[0, 0.55], [T.A_SPOT, 0.55], [T.A_SPOT + 0.12, 0.7], [T.A_SPOT + 0.35, 0.18], [T.FACE_OFF + 0.1, 0.08]], t), aim: kfs([[0, 0.15], [T.A_SPOT + 0.08, 0.15], [T.A_SPOT + 0.23, 1], [T.A_LOWER, 1], [T.A_LOWER + 0.7, 0.0]], t),
+      yaw: 0, headPitch: -0.03 - 0.22 * sstep(T.A_SPOT, T.A_SPOT + 0.07, t) * (1 - sstep(T.A_SPOT + 0.2, T.A_SPOT + 0.45, t)), fall: fallOf(T.B_SHOOT, t) });
+  }
+  return s;
+}
+const KID_SHOT = D.firstShotAt('C');
+const B_FALL = (() => { const dx = D.DUEL_B[0] - D.DUEL_C[0], dz = D.DUEL_B[2] - D.DUEL_C[2], l = Math.hypot(dx, dz); return [dx / l, dz / l]; })();
+function stateB(t) {
+  const z = kfl(D.B_Z, t);
+  const eatK = sstep(T.FOOD_TAKE + 0.12, T.B_EAT + 0.1, t) * (1 - sstep(T.B_POWER - 0.1, T.B_POWER + 0.15, t));   // 掏到吃的直接送到嘴边，手不先垂下去
+  return { x: 0, z, s: kfs([[0, 1.05], [T.B_POWER, 1.05], [T.B_POWER + 0.5, 1.15]], t), ph: z / D.STRIDE * Math.PI, walk: moving(D.B_Z, t) ? 1 : 0,
+    yaw: kfs([[0, Math.PI], [T.RUSTLE + 0.02, Math.PI], [T.B_AIM_KID + 0.12, B_YAW_KID], [T.B_LEAVE - 0.35, B_YAW_KID], [T.B_LEAVE, 0], [T.B_TURN, 0], [T.B_TURN + 0.3, 2.53]], t),
+    crouch: kfs([[0, 0.12], [T.LOOT0, 0.12], [T.LOOT0 + 0.3, 1.15], [T.FOOD_TAKE + 0.2, 1.15], [T.B_EAT, 0.95], [T.B_EAT + 0.4, 0.45], [T.B_POWER + 0.1, 0.45], [T.B_POWER + 0.6, 0.0]], t),
+    aim: kfs([[0, 0.2], [T.FACE_OFF, 0.2], [T.FACE_OFF + 0.18, 1], [15.8, 1], [16.2, 0.15], [T.LOOT0, 0.05], [T.B_AIM_KID, 0.05], [T.B_AIM_KID + 0.18, 1], [T.B_SPARE, 1], [T.B_SPARE + 0.5, 0.05], [T.B_TURN + 0.15, 0.05], [T.B_TURN + 0.55, 0.55]], t),
+    reach: sstep(T.LOOT0 + 0.25, T.FOOD_TAKE - 0.1, t) * (1 - sstep(T.FOOD_TAKE + 0.1, T.FOOD_TAKE + 0.45, t)),   // 手伸到尸体上掏一下，再缩回来
+    eat: eatK * (0.88 + 0.12 * Math.sin(t * 22)),
+    throw: clamp((t - T.FOOD + 0.2) / 0.5, 0, 1) * (t < T.FOOD + 0.6 ? 1 : 0),
+    tremble: (t > T.B_AIM_KID + 0.3 && t < T.B_SPARE) ? 0.035 * Math.sin(t * 47) + 0.02 * Math.sin(t * 83) : 0,
+    headPitch: t > T.LOOT0 && t < T.B_EAT ? 0.3 : -0.12 * eatK, fall: fallOf(T.KID_SHOOT + 0.04, t), fallDir: B_FALL, recoil: recoilOf('B', t), t, bph: 1.3,
+    headYaw: 1.25 * sstep(T.B_LEAVE + 0.55, T.B_LEAVE + 0.85, t) * (1 - sstep(T.B_LEAVE + 1.35, T.B_LEAVE + 1.65, t)) };   // 走开时回头看一眼跟在后面的小孩
+}
+const KID_TO_B = (() => { const dx = D.B_LOOT[0] - D.BUSH_KID[0], dz = D.B_LOOT[1] - D.BUSH_KID[2], l = Math.hypot(dx, dz); return [dx / l, dz / l]; })();   // 草丛 → B 的方向
+const B_YAW_KID = Math.atan2(KID_TO_B[0], KID_TO_B[1]), C_YAW_B = Math.atan2(-KID_TO_B[0], -KID_TO_B[1]);   // B 转身瞄草丛、小孩面朝 B 的朝向
+const kidPeek = t => 0;   // 偷看时人不出草丛，只露两只眼睛
+function stateC(t) {
+  const o = kidPeek(t), x = kfl(D.C_X, t) + KID_TO_B[0] * o, z = kfl(D.C_Z, t) + KID_TO_B[1] * o;
+  const peekMove = Math.abs(kidPeek(t + 0.03) - kidPeek(t - 0.03)) > 0.002, stand = sstep(T.EAT0 + 0.8, T.EAT0 + 1.3, t);
+  const crawl = 1 - sstep(T.KID_UP + 0.35, T.KID_UP + 0.6, t);
+  const beg = sstep(T.KID_UP + 0.45, T.KID_UP + 0.7, t) * (1 - sstep(T.B_SPARE + 0.3, T.B_SPARE + 0.6, t));
+  return { x, z, t, ph: (z - x) / D.KID_STRIDE * Math.PI * (crawl > 0.5 ? 1.6 : 1), walk: moving(D.C_Z, t) || peekMove ? 1 : 0,
+    // 一开始是个还在爬的小不点；B 给了吃的、吃完先小小长一下站起来；吃了灵果再一下子长到比 B 高出一大截
+    s: kfs([[0, 0.5], [T.EAT0 + 0.5, 0.5], [T.EAT0 + 1.1, 0.72], [T.SURGES[0] - 0.12, 0.72], [T.SURGES[0] + 0.1, 1.2], [T.SURGES[1] - 0.12, 1.12], [T.SURGES[1] + 0.1, 1.68], [T.SURGES[2] - 0.12, 1.6], [T.SURGES[2] + 0.1, 2.2], [T.GROW1, 2.1]], t),
+    yaw: kfs([[0, C_YAW_B], [T.B_LEAVE + 0.2, C_YAW_B], [T.B_LEAVE + 0.6, 0], [T.CUT_DUEL, 0], [T.CUT_DUEL + 0.3, -0.61]], t),
+    // 趴在草丛后 → 爬出来一点偷看 → 缩回去 → 爬出来跪着合手求饶、一下下作揖、发抖 → 跪着接住吃的吃掉 → 长一点、站起来跟着走 → 停下看灵草 → 蹲下摘 → 站起
+    knee: 1 - stand, crawl, beg,
+    crouch: kfs([[0, 0], [T.B_LEAVE, 0], [T.B_LEAVE + 0.4, 0.12], [T.KID_STOP, 0.12], [T.KID_SEE, 0.2], [T.KID_SEE + 0.4, 0.45], [T.PICK + 0.3, 0.45], [T.EAT, 0.25], [T.GROW0 + 0.3, 0.05]], t),
+    reach: sstep(T.FOOD + 0.3, T.FOOD + 0.55, t) * (1 - sstep(T.EAT0, T.EAT0 + 0.2, t)) + sstep(T.PICK - 0.25, T.PICK + 0.05, t) * (1 - sstep(T.PICK + 0.3, T.EAT, t)),
+    eat: sstep(T.EAT0, T.EAT0 + 0.2, t) * (1 - sstep(T.EAT0 + 0.7, T.EAT0 + 0.9, t)) + sstep(T.EAT, T.EAT + 0.2, t) * (1 - sstep(T.EAT + 0.45, T.EAT + 0.6, t)),
+    beamK: sstep(T.GUN0, T.GUN0 + 0.25, t), aim: sstep(T.GROW1 - 0.2, T.KID_SHOOT - 0.05, t),
+    headPitch: t > T.SPROUT0 + 0.2 && t < T.EAT ? 0.45 : 0.35 * beg, headRoll: beg * (0.18 + 0.03 * Math.sin(t * 41)),   // 歪着头仰望 B，发抖
+    fall: fallOf(KID_SHOT + 0.03, t), fallDir: fallDirOf('C'), recoil: recoilOf('C', t) };
+}
+const TM_YAW = Math.atan2(-(0 - TP[0]), -(STOP_Z - TP[2])) + 0.3;
+const TM_HEAD0 = Math.atan2(-(D.TM_X[2][1] - D.TM_X[1][1]), -(D.TM_Z[2][1] - D.TM_Z[1][1]));
+const wrapA = a => Math.atan2(Math.sin(a), Math.cos(a));
+// 举火把的人：火把已经点着，人藏在石头后；绕出来、站定、举高火把喊话
+function stateTM(t) {
+  const x = kfl(D.TM_X, t), z = kfl(D.TM_Z, t);
+  const dx = kfl(D.TM_X, t + 0.05) - kfl(D.TM_X, t - 0.05), dz = kfl(D.TM_Z, t + 0.05) - kfl(D.TM_Z, t - 0.05), walking = Math.hypot(dx, dz) > 0.004;
+  const heading = walking ? Math.atan2(-dx, -dz) : TM_HEAD0, k = sstep(T.TM_OUT1 - 0.25, T.TM_OUT1 + 0.35, t);
+  const face = TM_YAW + 0.45 * Math.sin((t - T.TORCH_ON) * 1.3) * sstep(T.TORCH_CALL - 0.4, T.TORCH_CALL, t);
+  return { x, z, yaw: heading + wrapA(face - heading) * k, walk: walking ? 1 : 0, ph: (t - T.TM_OUT0) * Math.PI / 0.34,
+    raise: lerp(lerp(0.15, 0.5, sstep(T.TM_OUT0 + 0.2, T.TM_OUT0 + 0.6, t)), 1, sstep(T.TORCH_CALL - 0.35, T.TORCH_CALL, t)), wave: Math.sin((t - T.TORCH_CALL) * 6) * sstep(T.TORCH_CALL, T.TORCH_CALL + 0.4, t),
+    headYaw: 0.25 * Math.sin((t - T.TORCH_ON) * 1.7) * k, crouch: 0.05, fall: fallOf(T.SHOT1 + 0.04, t, 0.6) };
+}
+function stateH(h, t) { const d = h.d; return { x: d.x, z: d.z, yaw: d.yaw + 0.04 * Math.sin(t * 0.9 + d.ph), s: d.s, crouch: d.crouch, aim: 1, t, bph: d.ph, tremble: 0.012 * Math.sin(t * 1.7 + d.ph),   // 端着枪、轻轻地晃
+  recoil: recoilOf(d.id, t), fall: fallOf(D.firstShotAt(d.id) + 0.03, t), fallDir: fallDirOf(d.id) }; }
+const _v = V(0, 0, 0);
+function torchAt(t) {
+  pose(TM, stateTM(Math.min(t, T.SHOT1))); TM.root.updateMatrixWorld(true);
+  const hand = TM.torchTip.getWorldPosition(_v).clone();
+  if (t <= T.SHOT1) return { p: hand, ground: false };
+  const u = t - T.SHOT1, fallT = Math.sqrt(2 * Math.max(0.05, hand.y - 0.08) / 9.8), k = Math.min(u, fallT);
+  return { p: V(hand.x + 0.4 * k, Math.max(0.08, hand.y - 4.9 * k * k), hand.z - 1.6 * k), ground: u >= fallT };
+}
+// 某个角色在某一刻的枪口 / 胸口世界坐标（摆一次姿势再读）
+function anchorOf(who, t, part) {
+  const map = { A: [A, stateA], B: [B, stateB], C: [KID, stateC], TM: [TM, stateTM] };
+  let h, st;
+  if (map[who]) { h = map[who][0]; st = map[who][1](t); } else { h = HUNT.find(x => x.d.id === who); st = stateH(h, t); }
+  pose(h, st); h.root.updateMatrixWorld(true);
+  if (part === 'muzzle') { const m = who === 'C' ? h.beamMuzzle : h.rifle && h.rifle.muzzle; if (m) return m.getWorldPosition(V(0, 0, 0)); }
+  return h.torso.localToWorld(V(0, h.o.kid ? 0.42 : 0.5, 0));
+}
+
+// 森林里的所有开枪（光、枪口、弹道）
+const FIRES = [
+  { t: T.SHOT1, from: 'SNIPER', to: 'TM', I: 1 },
+  { t: T.B_SHOOT, from: 'B', to: 'A', I: 1.3 },
+  { t: T.KID_SHOOT, from: 'C', to: 'B', I: 7, big: true, cyan: true },
+  ...D.SHOTS.filter(s => !s.space).map(s => ({ t: s.t, from: s.from, to: s.to, I: 1.1 })),
+];
+// 每一枪的光色：开场射手和 B 是暖金；小孩是青色；揭示里的猎人各有各的光色（青、冰蓝、紫、橙红、金），弹道、飞溅、烧洞都用这个颜色
+const BEAM_PAL = [0x7fe8ff, 0x9cc8ff, 0xb89cff, 0xff8a66, 0xffd27a, 0x8fffc8];
+for (const f of FIRES) {
+  if (f.from === 'C') f.cyan = true;
+  const hc = [...String(f.from)].reduce((a, c) => a * 31 + c.charCodeAt(0) | 0, 7);
+  f.col = new THREE.Color(f.from === 'SNIPER' || f.from === 'B' ? 0xffc070 : f.cyan ? 0x7ff0ff : BEAM_PAL[Math.abs(hc) % BEAM_PAL.length]);
+}
+for (const f of FIRES) {   // 预先算好起止点（纯函数：只依赖开枪那一刻）
+  f.p0 = f.from === 'SNIPER' ? V(...D.SNIPER_POS) : anchorOf(f.from, f.t, 'muzzle');
+  f.p1 = anchorOf(f.to, f.t + 0.05, 'chest');
+}
+// ---------- B 的金光圈散开的火星；小孩长大（光圈、旋涡、冲击波）和脉冲枪凝成 ----------
+const fxPts = (n) => { const P = makePoints(n); return P; };
+const setPtsScale = (P, fov) => { P.p.material.uniforms.uScale.value = H / (2 * Math.tan(fov * Math.PI / 360)); };
+const GSPK = fxPts(140), gsp = []; { const Rg2 = rng(4411); for (let i = 0; i < GSPK.n; i++) gsp.push([Rg2() * 6.283, 0.4 + Rg2() * 0.9, 0.3 + Rg2() * 0.8, Rg2()]); }
+let FX_FOV = 40;
+function fxGoldSparks(t, pw, bz, on) {
+  const u = pw - 0.38, vis = on && u > 0 && u < 1.0; GSPK.p.visible = vis; if (!vis) return; setPtsScale(GSPK, FX_FOV);
+  for (let i = 0; i < GSPK.n; i++) { const [a, sp, up, h] = gsp[i], r = 0.6 + sp * (1 - Math.exp(-u * 3)), j = i * 3, al = Math.pow(1 - u, 1.5) * (0.6 + 0.4 * Math.sin(t * 30 + h * 40));
+    GSPK.pos[j] = Math.cos(a) * r; GSPK.pos[j + 1] = 2.8 + up * u - 0.6 * u * u; GSPK.pos[j + 2] = bz + Math.sin(a) * r;
+    GSPK.size[i] = 0.025 + 0.02 * h; GSPK.col[j] = al; GSPK.col[j + 1] = 0.78 * al; GSPK.col[j + 2] = 0.42 * al; }
+  ptsDirty(GSPK);
+}
+const KRINGS = [...Array(6)].map(() => { const m = new THREE.Mesh(new THREE.TorusGeometry(1, 0.03, 6, 64), new THREE.MeshBasicMaterial({ color: 0x8ff6ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false })); m.rotation.x = Math.PI / 2; m.visible = false; scene.add(m); return m; });
+const KFOODRING = new THREE.Mesh(new THREE.TorusGeometry(1, 0.07, 6, 48), new THREE.MeshBasicMaterial({ color: 0xffd28a, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false })); KFOODRING.rotation.x = Math.PI / 2; KFOODRING.visible = false; scene.add(KFOODRING);
+const KSHOCK = new THREE.Mesh(new THREE.RingGeometry(0.9, 1, 96), new THREE.MeshBasicMaterial({ color: 0x9ff8ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+KSHOCK.rotation.x = -Math.PI / 2; KSHOCK.visible = false; scene.add(KSHOCK);
+const KVORT = fxPts(700), kvo = []; { const Rk = rng(5151); for (let i = 0; i < KVORT.n; i++) kvo.push([Rk() * 6.283, 0.6 + Rk() * 0.9, Rk(), Rk()]); }
+const KGUN = fxPts(520), kgp = [];   // 枪的粒子：目标点在枪的某个零件上，起点在四周，按零件前后依次飞过去
+const KCHARGE = sprite(cyanTex, true); KCHARGE.visible = false;
+function kidFx(t, cs, fade, on) {
+  const kp = V(cs.x, 0, cs.z), s = cs.s, Hh = 1.55 * s;
+  // 光圈：每一下猛长冲起两道，从脚下冲过头顶再散开；越后面越大
+  KRINGS.forEach((m, i) => { const t0 = T.SURGES[i >> 1] - 0.14 + (i & 1) * 0.12, u = (t - t0) / 0.5; m.visible = on && u > 0 && u < 1;
+    if (!m.visible) return; const k = ease3(u); m.position.set(kp.x, 0.05 + Hh * 1.35 * k, kp.z); m.scale.setScalar((0.42 + 0.1 * (i >> 1)) * s * (1 + 0.4 * sstep(0.7, 1, u)));
+    m.material.opacity = Math.min(1, u * 6) * (1 - sstep(0.65, 1, u)) * fade; });
+  // 吃了 B 给的东西长一点：一圈小金光从脚升过头顶散掉（和 B 吃东西同一种光圈，小一号）
+  const fu = (t - T.EAT0 - 0.45) / 0.65; KFOODRING.visible = on && fu > 0 && fu < 1;
+  if (KFOODRING.visible) { KFOODRING.position.set(kp.x, 0.04 + Hh * 1.3 * ease3(fu), kp.z); KFOODRING.scale.setScalar(0.42 * s * (1 + 0.5 * sstep(0.7, 1, fu))); KFOODRING.material.opacity = Math.min(1, fu * 6) * (1 - sstep(0.65, 1, fu)) * fade; }
+  // 地面冲击波：长到最高那一刻，一圈青光贴地炸开
+  const su = (t - T.GROW1 + 0.15) / 0.6; KSHOCK.visible = on && su > 0 && su < 1;
+  if (KSHOCK.visible) { KSHOCK.position.set(kp.x, 0.04, kp.z); KSHOCK.scale.setScalar(0.5 + 7 * ease3(su)); KSHOCK.material.opacity = Math.pow(1 - su, 2) * fade; }
+  // 旋涡：周围的光点被卷着往上转，越往上越贴近身体
+  const va = sstep(T.GROW0 - 0.15, T.GROW0 + 0.15, t) * (1 - sstep(T.GROW1, T.GROW1 + 0.35, t)) * fade; KVORT.p.visible = on && va > 0.01;
+  if (KVORT.p.visible) { setPtsScale(KVORT, FX_FOV);
+    for (let i = 0; i < KVORT.n; i++) { const [a0, sp, off, h] = kvo[i], p = (t * sp * 1.4 + off) % 1, a = a0 + p * 7 + t * 5, r = lerp(1.9, 0.32, Math.sqrt(p)) * s * 0.75, j = i * 3, b = Math.sin(Math.PI * p) * va * (0.6 + 0.4 * h);
+      KVORT.pos[j] = kp.x + Math.cos(a) * r; KVORT.pos[j + 1] = p * Hh * 1.25; KVORT.pos[j + 2] = kp.z + Math.sin(a) * r;
+      KVORT.size[i] = (0.02 + 0.025 * h) * (0.7 + 0.3 * s); KVORT.col[j] = 0.55 * b; KVORT.col[j + 1] = b; KVORT.col[j + 2] = b; }
+    ptsDirty(KVORT); }
+  // 脉冲枪：凝成的前沿从枪托（z 0.35）走到枪口（z -1.15）；零件被前沿扫过就亮出来
+  const G = KID.beamG; G.visible = on && t > T.GUN0;
+  if (!kgp.length) { const Rq = rng(6262); for (let i = 0; i < KGUN.n; i++) { const pt = KID.gunParts[Math.floor(Rq() * KID.gunParts.length)], bb = new THREE.Box3().setFromObject(pt.m); const lp = V(lerp(bb.min.x, bb.max.x, Rq()), lerp(bb.min.y, bb.max.y, Rq()), lerp(bb.min.z, bb.max.z, Rq()));
+    kgp.push({ lp, dir: V(Rq() - 0.5, Rq() - 0.3, Rq() - 0.5).normalize(), r: 1.2 + 2.2 * Rq(), sw: (Rq() - 0.5) * 5, h: Rq() }); } }
+  const zAt = k => lerp(0.35, -1.15, k), front = zAt(sstep(T.GUN0 + 0.15, T.GUN1, t)), formed = sstep(T.GUN1 - 0.05, T.GUN1 + 0.1, t);
+  const charge = sstep(T.GUN1, T.KID_SHOOT, t), shot = t > T.KID_SHOOT ? Math.exp(-(t - T.KID_SHOOT) / 0.12) : 0, gone = 1 - sstep(KID_SHOT, KID_SHOT + 0.6, t);
+  KID.gunParts.forEach((q, i) => { const a = sstep(q.z + 0.12, q.z - 0.05, front) * fade * gone;   // 前沿扫过：先闪白再定成本色
+    const flash = Math.exp(-Math.pow((front - q.z) / 0.08, 2)) * (1 - formed);
+    q.m.material.opacity = q.glow ? a * (0.7 + 0.3 * Math.sin(t * 20 + i) * (1 - formed) + 0.6 * flash) : a;
+    q.m.material.color.set(q.glow ? 0x8ff6ff : 0x0b1c24).lerp(WHITE_C, q.glow ? 0.6 * flash + 0.5 * shot : 0.7 * flash); });
+  KID.coils.forEach((c, i) => { const pz = Math.pow(Math.max(0, Math.sin(t * 18 - i * 1.3)), 4) * charge; c.scale.setScalar(1 + 0.35 * pz + 0.6 * shot); c.material.color.set(0x8ff6ff).lerp(WHITE_C, 0.6 * pz + shot); });
+  KID.emit.scale.setScalar(1 + 0.4 * charge + 1.2 * shot);
+  KCHARGE.visible = G.visible && charge > 0.01 && gone > 0.5; if (KCHARGE.visible) { KCHARGE.position.copy(KID.beamMuzzle.getWorldPosition(V(0, 0, 0))); KCHARGE.scale.setScalar((0.25 + 0.55 * charge) * s * 0.6 * (0.85 + 0.15 * Math.sin(t * 40))); KCHARGE.material.opacity = charge * fade; }
+  // 粒子：从四周旋着飞到枪上，到了就一闪消失；前沿扫到它的零件时正好到
+  const gv = on && t > T.GUN0 - 0.5 && t < T.GUN1 + 0.3; KGUN.p.visible = gv;
+  if (gv) { setPtsScale(KGUN, FX_FOV); const sc = new THREE.Vector3(); G.getWorldScale(sc);
+    for (let i = 0; i < KGUN.n; i++) { const q = kgp[i], j = i * 3, tw = G.localToWorld(q.lp.clone());
+      const ta = lerp(T.GUN0 + 0.15, T.GUN1, clamp((0.35 - q.lp.z) / 1.5, 0, 1)) + 0.05 * q.h, u = clamp(1 - (ta - t) / 0.6, 0, 1);
+      const live = t > ta - 0.6 && t < ta + 0.08, k = ease3(u), off = q.dir.clone().multiplyScalar(q.r * sc.x * (1 - k)).applyAxisAngle(Y1, q.sw * (1 - k));
+      const b = live ? (0.4 + 0.6 * k) * (t > ta ? 1 - (t - ta) / 0.08 : 1) * fade : 0;
+      KGUN.pos[j] = tw.x + off.x; KGUN.pos[j + 1] = tw.y + off.y; KGUN.pos[j + 2] = tw.z + off.z;
+      KGUN.size[i] = 0.05 * (1 + k); KGUN.col[j] = (0.5 + 0.5 * k) * b * 1.6; KGUN.col[j + 1] = b * 1.6; KGUN.col[j + 2] = b * 1.6; }
+    ptsDirty(KGUN); }
+}
+// 中弹：子弹到胸口那一下（开枪后 0.05 秒）——白热闪光 + 从背后穿出去的一蓬火星碎屑（顺着弹道往后喷，带重力，白→橙→红慢慢熄）+ 少量往回溅；
+// 胸口留一个烧红的洞，跟着身体倒下，慢慢暗掉。参数预先随机好，画面仍是 t 的纯函数
+const HIT_DT = 0.05, NSP = 170, WHITE_C = new THREE.Color(1, 1, 1);
+const HITP = makePoints(FIRES.length * NSP), hitPar = [];
+{ const Rh = rng(7171);
+  FIRES.forEach(f => { const d = f.p1.clone().sub(f.p0).normalize();
+    for (let j = 0; j < NSP; j++) { const back = Rh() < 0.22, rv = V(Rh() - 0.5, Rh() - 0.5, Rh() - 0.5).multiplyScalar(2);
+      const dir = back ? d.clone().multiplyScalar(-0.5).addScaledVector(rv, 0.8).normalize() : d.clone().addScaledVector(rv, 0.5).normalize();
+      dir.y += 0.25 * Rh();
+      hitPar.push({ v: dir.multiplyScalar((back ? 1 + 2 * Rh() : 2.5 + 5.5 * Rh() * Rh()) * (f.big ? 1.6 : 1)), life: 0.45 + 0.8 * Rh(), sz: (0.018 + 0.03 * Rh()) * (f.big ? 1.5 : 1), h: Rh() }); } });
+}
+const HITF = FIRES.map(() => { const s = sprite(flashTex); s.visible = false; return s; });
+const HOLE = FIRES.map(() => { const s = sprite(flashTex); s.visible = false; s.material.depthTest = true; return s; });
+function hitRender(t, fade, camPos, fov) {
+  HITP.p.material.uniforms.uScale.value = H / (2 * Math.tan(fov * Math.PI / 360)); let any = false;
+  FIRES.forEach((f, i) => {
+    const u = t - f.t - HIT_DT, on = u > 0 && u < 2.6 && fade > 0.01;
+    const kd = on ? clamp(camPos.distanceTo(f.p1) / 5, 1, 5) : 1, kv = Math.sqrt(kd) * 0.9 + 0.1;   // 远处的猎人：飞溅铺得更开、点更大，手机上也看得见
+    for (let j = 0; j < NSP; j++) { const k = i * NSP + j, q = hitPar[k], j3 = k * 3;
+      if (!on || u > q.life) { HITP.size[k] = 0; HITP.col.fill(0, j3, j3 + 3); continue; }
+      any = true; const dr = (1 - Math.exp(-2.6 * u)) / 2.6;
+      HITP.pos[j3] = f.p1.x + q.v.x * dr * kv; HITP.pos[j3 + 1] = Math.max(0.03, f.p1.y + q.v.y * dr * kv - 3.2 * kv * u * u); HITP.pos[j3 + 2] = f.p1.z + q.v.z * dr * kv;
+      const heat = Math.exp(-u / (0.12 + 0.2 * q.h)), a = Math.pow(1 - u / q.life, 1.4) * fade * 2.2;
+      HITP.size[k] = q.sz * (1 + 1.5 * heat) * kd * 0.8;
+      const w = 0.75 * heat * heat, c = f.col;   // 刚炸出来白热，很快变成这一枪的光色，再暗下去
+      HITP.col[j3] = (c.r + (1 - c.r) * w) * a; HITP.col[j3 + 1] = (c.g + (1 - c.g) * w) * a; HITP.col[j3 + 2] = (c.b + (1 - c.b) * w) * a;
+    }
+    const fl = HITF[i]; fl.visible = on && u < 0.3;
+    if (fl.visible) { fl.position.copy(f.p1); fl.scale.setScalar(((f.big ? 2.6 : 1.3) * Math.exp(-u / 0.07) + 0.35 * Math.exp(-u / 0.25)) * Math.sqrt(kd)); fl.material.color.copy(f.col).lerp(WHITE_C, 0.65); fl.material.opacity = fade; }
+    const ho = HOLE[i]; ho.visible = on;
+    if (on) { const c = anchorOf(f.to, t, 'chest'), tc = camPos.clone().sub(c).normalize(); ho.position.copy(c).addScaledVector(tc, 0.16);
+      const g = Math.exp(-u / 1.1) * (0.85 + 0.15 * Math.sin(t * 23 + i));
+      ho.scale.setScalar((f.big ? 0.5 : 0.3) * (0.6 + 0.4 * g) * Math.sqrt(kd) * 1.2); ho.material.color.copy(f.col).lerp(WHITE_C, 0.5 * Math.exp(-u / 0.3)); ho.material.opacity = g * fade; }
+  });
+  HITP.p.visible = any; if (any) ptsDirty(HITP);
+}
+// 背景提亮：小孩那一枪把整片森林照亮，之后一直留一点余光让猎人看得见，直到化成宇宙
+function flashL(t) {
+  let L = 0; for (const f of FIRES) if (t >= f.t && t < f.t + 4) L += (f.big ? 1.2 : 0.18) * f.I / (f.big ? 7 : 1) * Math.exp(-(t - f.t) / (f.big ? 0.9 : 0.2));
+  return L + 0.22 * sstep(T.KID_SHOOT, T.KID_SHOOT + 0.3, t) * (1 - sstep(T.MORPH0, T.MORPH0 + 1.5, t));
+}
+
+buildGalaxies();
+
+// ---------- 镜头（硬切） ----------
+// 揭示之后：镜头从 MORPH0 起一路往后拉到片尾（一条连续的运动，不再切）。距离按对数长：先慢慢起步，化开时快，恒星广播时放慢，炸完再加速，最后又慢下来
+const CENTER = V(...D.CENTER);
+const SPACE_LOOK = V(...D.SPACE_LOOK), PULL_DIR = V(...D.PULL_DIR), END_DIR = V(...D.END_DIR);
+const PULL_L0 = V(-8, 4, -30), PULL_P0 = V(14.5, 3.3, -30), PULL_DIR0 = PULL_P0.clone().sub(PULL_L0).normalize();
+const PULL_RATE = [[T.MORPH0, 0], [T.MORPH0 + 0.6, 0.12], [T.M_FORM, 0.42], [T.MORPH1 + 0.4, 0.42], [T.STAR_PASS + 0.5, 0.14], [T.IMPACT, 0.12], [T.IMPACT + 0.7, 0.2], [SDUR, 0.1]];
+const PULL_LD = []; { let ld = Math.log(PULL_P0.distanceTo(PULL_L0)); for (let t = T.MORPH0; t <= SDUR + 0.02; t += 0.01) { PULL_LD.push(ld); ld += kfl(PULL_RATE, t) * 0.01; } }
+function pullAt(t) {
+  const i = clamp((t - T.MORPH0) / 0.01, 0, PULL_LD.length - 1.001), i0 = Math.floor(i), ld = lerp(PULL_LD[i0], PULL_LD[i0 + 1], i - i0);
+  const look = PULL_L0.clone().lerp(SPACE_LOOK, sstep(T.M_FORM, T.STAR_PASS + 0.5, t));
+  const dir = PULL_DIR0.clone().lerp(PULL_DIR, sstep(T.MORPH0 + 0.3, T.STAR_PASS + 0.5, t)).lerp(END_DIR, sstep(T.IMPACT - 1.5, SDUR, t)).normalize();
+  return { pos: look.clone().add(dir.multiplyScalar(Math.exp(ld))), look };
+}
+// 紧张度 0~1：火把出现到开枪、对峙越喊越紧到开枪前、B 瞄小孩到放下枪；开枪前那一下静场仍算最紧
+function tensionAt(t) {
+  return Math.max(sstep(T.TORCH_ON, T.SHOT1, t) * (1 - sstep(T.SHOT1, T.SHOT1 + 2.5, t)),
+    0.6 * sstep(T.A_SPOT, T.A_SPOT + 0.3, t) * (1 - sstep(T.FACE_OFF, T.FACE_OFF + 0.5, t)) + sstep(T.FACE_OFF, T.HUSH, t) * (1 - sstep(T.B_SHOOT, T.B_SHOOT + 0.6, t)),
+    sstep(T.RUSTLE, T.B_AIM_KID + 0.5, t) * (1 - sstep(T.B_SPARE, T.B_SPARE + 1.0, t)));
+}
+function hand(t, a) { return V(a * (Math.sin(t * 1.7) + 0.5 * Math.sin(t * 4.3)), a * (Math.sin(t * 2.1 + 1) + 0.4 * Math.sin(t * 3.7)), 0); }
+const KID_DIR = V(-KID_TO_B[0], 0, -KID_TO_B[1]);   // B → 草丛
+function camAtFilm(t) {
+  let pos, look, fov = 40, roll = 0, shot;
+  if (t < T.CUT_CLEARING) {                         // ① 侧面横跟 → 绕到 A 肩后看火把 → 伏低
+    shot = 1;
+    const a = stateA(t), pa = V(a.x, 0, a.z), th = V(TP[0], 1.6, TP[2]);
+    const k2 = sstep(T.TORCH_ON + 0.5, T.TORCH_ON + 1.9, t), k3 = sstep(T.DROP - 0.03, T.DROP + 0.6, t);
+    const d = V(-Math.sin(A_FACE), 0, -Math.cos(A_FACE)), right = V(-d.z, 0, d.x);
+    const side = V(5.0, 1.3, -0.8), sh = d.clone().multiplyScalar(-1.9).add(right.clone().multiplyScalar(0.72)).setY(1.62);
+    const low = d.clone().multiplyScalar(-1.6).add(right.clone().multiplyScalar(0.62)).setY(0.95);
+    const ang = k => Math.atan2(k.x, k.z), rad = k => Math.hypot(k.x, k.z);
+    let a0 = ang(side), a1 = ang(sh); if (a1 - a0 > Math.PI) a1 -= 2 * Math.PI; if (a0 - a1 > Math.PI) a1 += 2 * Math.PI;
+    const an = lerp(a0, a1, k2), rr = lerp(rad(side), rad(sh), k2 * k2), hy = lerp(side.y, sh.y, k2);
+    pos = pa.clone().add(V(rr * Math.sin(an), hy, rr * Math.cos(an)).lerp(low, k3));
+    look = pa.clone().add(V(0, 1.0, -0.9)).lerp(th, k2).lerp(V(TP[0], 0.4, TP[2]), k3 * 0.6);
+    pos.y += 0.018 * (1 - sstep(T.STOP0, T.STOP, t)) * Math.abs(Math.sin(a.ph));
+    fov = lerp(lerp(40, 30, sstep(T.TORCH_ON + 1.2, T.SHOT1 - 0.2, t)), 36, k3);
+    pos.add(hand(t, 0.008));
+  } else if (t < T.CUT_OTS) {                       // ② 侧面全景：A 走进空地，B 从雾里出来，两人同时举枪
+    shot = 2; const k = sstep(T.CUT_CLEARING, T.CUT_OTS, t), kz = sstep(T.A_SPOT + 0.12, T.FACE_OFF + 0.05, t);   // A 一发现，镜头就顺着他的枪口摇过去   // 先跟着半蹲快跑的 A，再横摇到两人中间
+    const zc = lerp(stateA(t).z - 0.9, -19.7, kz);
+    pos = V(lerp(3.6, 7.4, kz), 1.25, zc); look = V(0, 1.0, zc - 0.2); fov = 46 - 5 * sstep(T.A_SPOT, T.A_SPOT + 0.1, t) * (1 - sstep(T.A_SPOT + 0.3, T.FACE_OFF, t)); pos.add(hand(t, 0.008 * (1 - kz)));   // 贴近 A（在左边那棵前景树里侧），停下后再退开成两人全景
+  } else if (t < T.CUT_LOOT) {                      // ③ A 的肩后：对喊；A 中枪，镜头跟着他倒下
+    shot = 3;
+    const k = ease3((t - T.B_SHOOT) / 0.9) * (t > T.B_SHOOT ? 1 : 0);
+    pos = V(0.6, 1.62, -13.95).lerp(V(1.35, 0.32, -13.1), k); look = V(0.05, 1.55, -24.0).lerp(V(0.2, 1.0, -24.0), k);
+    fov = lerp(lerp(34, 27, sstep(9.0, 14.7, t)), 36, k); roll = 0.32 * k;
+    pos.add(hand(t, 0.006 * (1 - k) * (1 + 1.5 * tensionAt(t))));
+  } else if (t < T.CUT_AIM) {                       // ④ 贴地侧面：A 的尸体在前景，B 背走枪和包、翻出吃的吃下去、一圈金光；背景草丛里小孩露头
+    shot = 4; const k = sstep(T.CUT_LOOT, T.CUT_AIM, t);
+    pos = V(4.8, 0.85, lerp(-14.1, -14.3, k)); look = V(-0.8, 0.95, lerp(-14.75, -14.95, k)); fov = 44;   // B 在画面右 1/3，小孩的草丛在左 1/3
+  } else if (t < T.CUT_KIDPOV) {                    // ⑤ B 的肩后：枪口对着草丛，站起来的是个举着手的小孩
+    shot = 5; const k = sstep(T.CUT_AIM, T.CUT_KIDPOV, t), right = V(-KID_DIR.z, 0, KID_DIR.x);
+    pos = V(D.B_LOOT[0], 0, D.B_LOOT[1]).add(KID_DIR.clone().multiplyScalar(lerp(-0.75, -0.6, k))).add(right.multiplyScalar(0.62)).setY(1.78);   // 紧贴 B 的右肩往下看：草丛前爬出来一个小不点
+    const kc = stateC(t); look = V(kc.x, lerp(0.25, 0.42, sstep(T.KID_UP + 0.3, T.KID_UP + 0.7, t)), kc.z); fov = lerp(11, 9, k); pos.add(hand(t, 0.006));
+  } else if (t < T.CUT_SPARE) {                     // ⑥ 小孩身后：举着的手在前景，看 B 的枪口发抖、放下
+    shot = 6; const right = V(-KID_DIR.z, 0, KID_DIR.x);
+    const kc = stateC(t); pos = V(kc.x, 0.78, kc.z).add(KID_DIR.clone().multiplyScalar(1.0)).add(right.multiplyScalar(0.6)).add(hand(t, 0.01));   // 小孩身后、贴着他的高度往上看 B
+    look = V(D.B_LOOT[0], 1.25, D.B_LOOT[1]); fov = lerp(30, 27, sstep(T.CUT_KIDPOV, T.CUT_SPARE, t));
+  } else if (t < T.CUT_PATHS) {                     // ⑦ 侧面：抛给小孩吃的，转身走，小孩跟上
+    shot = 7; const k = sstep(T.B_LEAVE, T.CUT_PATHS, t);
+    pos = V(4.4, 0.85, lerp(-14.6, -16.6, k)); look = V(-1.2, 0.65, lerp(-14.6, -16.9, k)); fov = 40; pos.add(hand(t, 0.006));
+  } else if (t < T.CUT_DUEL) {                      // ⑧ 侧面横跟两条路 → 小孩脚边长出灵草，推近
+    shot = 8; const b = stateB(t), c = stateC(t);
+    const kk = sstep(T.SPROUT0 - 0.8, T.SPROUT0 + 0.4, t), push = sstep(T.SPROUT0 + 0.2, T.KID_SEE + 0.3, t), push2 = sstep(T.GROW0 - 0.2, T.CUT_DUEL, t);
+    const zc = lerp((b.z + c.z) / 2, c.z - 0.5, kk);
+    pos = V(lerp(lerp(7.4, 3.8, push), 3.4, push2), lerp(1.4, 1.5, push), zc); look = V(-2.4, lerp(1.0, lerp(0.75, 2.0, push2), push), zc); fov = lerp(lerp(40, 28, push), 36, push2); pos.add(hand(t, 0.006));
+  } else if (t < T.CUT_REVEAL) {                    // ⑨ B 的肩后：回头看见长大的小孩
+    shot = 9; const d = V(-3.2, 0, 4.6).normalize(), right = V(-d.z, 0, d.x);
+    const mid = V(-1.6, 0, -32.2), side = V(4.6, 0, 3.2).normalize();          // 侧面两人同框、离镜头差不多远：长大的小孩比 B 高出一大截
+    pos = mid.clone().addScaledVector(side, 7.5).setY(1.3); look = mid.clone().setY(1.75); fov = 42; pos.add(hand(t, 0.01));
+  } else if (t < T.MORPH0) {                        // ⑩ 揭示：满林猎人，连锁
+    shot = 10;
+    pos = V(15, 3.2, -30).add(V(-0.5, 0.1, 0).multiplyScalar(sstep(T.CUT_REVEAL, T.MORPH0, t)));
+    look = V(-12, 1.0, -32).lerp(PULL_L0, sstep(T.CHAIN0, T.MORPH0, t)); fov = 54;
+  } else {                                          // ⑪ 一路往后拉到片尾：树隐去、人化成星系散开、整片太空显出来、恒星广播被灭、星系之间互射
+    shot = 11; ({ pos, look } = pullAt(t)); fov = lerp(54, 50, sstep(T.MORPH0, T.STAR_PASS, t));
+  }
+  // 枪声震动
+  let sh = 0; for (const f of FIRES) if (t >= f.t && t < f.t + 0.6) sh += 0.03 * f.I * Math.exp(-(t - f.t) / 0.1) / (f.big ? 2 : 1);
+  if (t > T.IMPACT) sh += 0.6 * Math.exp(-(t - T.IMPACT) / 0.25);
+  look.x += sh * Math.sin(t * 90); look.y += sh * Math.cos(t * 70);
+  return { pos, look, fov, roll, shot };
+}
+
+buildSky(); buildStar(); buildEntries(); buildWar(); buildTri();
+
+const NEXT_EP = '四维碎块';
+// 片名“从黑暗里长出来”：宋体粗字（更有《三体》的书卷气）。每个字从底部往上，一缕一缕像树苗、根须一样长出来（每一列快慢不同），
+// 长到的地方亮起，生长前沿带一道冷光；长满后定成银白。整张字按 2 倍分辨率预先画好、逐像素算出现的先后
+const TTL = (() => {
+  const S = 2, w = 820, h = 210, c = Object.assign(document.createElement('canvas'), { width: w * S, height: h * S }), g = c.getContext('2d');
+  g.font = `900 ${126 * S}px "Songti SC", "STSong", "Noto Serif CJK SC", serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.letterSpacing = `${40 * S}px`; g.fillStyle = '#fff';
+  g.fillText('黑暗森林', w * S / 2 + 20 * S, h * S / 2 + 6 * S);
+  const src = g.getImageData(0, 0, w * S, h * S), N = w * S * h * S, thr = new Float32Array(N), Rn = rng(8080), ph = [...Array(8)].map(() => Rn() * 6.283);
+  for (let y = 0; y < h * S; y++) for (let x = 0; x < w * S; x++) { const i = y * w * S + x, X = x / S, Y = y / S;
+    const col = 0.5 + 0.5 * (0.45 * Math.sin(X * 0.21 + ph[0]) + 0.3 * Math.sin(X * 0.53 + ph[1]) + 0.25 * Math.sin(X * 1.31 + ph[2]));   // 每一列长得快慢不同：一缕缕往上窜
+    thr[i] = 0.08 + (1 - Y / h) * 0.62 + 0.26 * col + 0.04 * Math.sin(Y * 0.7 + X * 0.3 + ph[3]); }
+  const out = Object.assign(document.createElement('canvas'), { width: w * S, height: h * S }), og = out.getContext('2d'), img = og.createImageData(w * S, h * S);
+  return { w, h, src: src.data, thr, out, og, img, N, last: -1 };
+})();
+function drawGrowTitle(k) {
+  const r = 0.03 + 0.95 * (0.35 * k + 0.65 * k * k * (3 - 2 * k)), T0 = TTL;   // 一开始就冒头，中段长得最快，最后慢慢长满
+  if (Math.abs(r - T0.last) > 1e-4) { T0.last = r; const d = T0.img.data, A = T0.src, th = T0.thr;
+    for (let i = 0, j = 0; i < T0.N; i++, j += 4) { const a0 = A[j + 3]; if (!a0) { d[j + 3] = 0; continue; }
+      const e = r - th[i], on = e <= 0 ? 0 : Math.min(1, e / 0.05), edge = Math.exp(-(e * e) / 0.0012) * (e > -0.03 ? 1 : 0);
+      const settle = Math.min(1, Math.max(0, (e - 0.08) / 0.25));   // 刚长出来偏冷蓝，慢慢定成银白
+      d[j] = Math.min(255, 150 + 85 * settle + 105 * edge); d[j + 1] = Math.min(255, 205 + 33 * settle + 50 * edge); d[j + 2] = 255;
+      d[j + 3] = a0 * Math.min(1, on * 0.95 + edge * 0.9); }
+    T0.og.putImageData(T0.img, 0, 0); }
+  ctx.save(); ctx.shadowColor = 'rgba(120,190,255,0.55)'; ctx.shadowBlur = 26 * (1 - 0.6 * k);
+  ctx.drawImage(T0.out, W / 2 - T0.w / 2, H / 2 - 110 - T0.h / 2, T0.w, T0.h); ctx.restore();
+}   // 片尾下期预告的标题：定了下一期只改这一行
+// ---------- 2D 合成：辉光、颗粒、暗角、文字 ----------
+const out = document.getElementById('out'), ctx = out.getContext('2d');
+const small = Object.assign(document.createElement('canvas'), { width: 480, height: 270 }), sctx = small.getContext('2d');
+const small2 = Object.assign(document.createElement('canvas'), { width: 480, height: 270 }), s2 = small2.getContext('2d');
+const grain = Object.assign(document.createElement('canvas'), { width: 512, height: 512 });
+{ const g = grain.getContext('2d'), id = g.createImageData(512, 512), Rg = rng(5); for (let i = 0; i < id.data.length; i += 4) { const v = Rg() * 255; id.data[i] = id.data[i + 1] = id.data[i + 2] = v; id.data[i + 3] = 255; } g.putImageData(id, 0, 0); }
+const grainPat = ctx.createPattern(grain, 'repeat');
+function toScreen(p) { const q = p.clone().project(camera); return [(q.x + 1) / 2 * W, (1 - q.y) / 2 * H, q.z < 1]; }
+function text(s, x, y, size, color, weight, spacing) {
+  ctx.save(); ctx.font = `${weight || 700} ${size}px ${SANS}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; if (spacing) ctx.letterSpacing = spacing;
+  const w = ctx.measureText(s).width; x = clamp(x, 50 + w / 2, W - 50 - w / 2);
+  ctx.shadowColor = 'rgba(0,0,0,0.95)'; ctx.shadowBlur = 18; ctx.fillStyle = color; ctx.fillText(s, x, y); ctx.restore();
+}
+// 对喊：A 的话在画面下方（像他自己在喊），B 的话出现在 B 头上；新的一句弹出，对方那句变暗
+function drawLines(t, shot) {
+  if (shot !== 3 || t < D.LINES[0].t) return;
+  const latest = D.LINES.filter(l => l.t <= t).pop();
+  for (const who of ['A', 'B']) {
+    const l = D.LINES.filter(x => x.who === who && x.t <= t).pop(); if (!l) continue;
+    if (who === 'B' && t >= T.B_SHOOT) continue;
+    const k = sstep(l.t, l.t + 0.12, t), pop = 1 + 0.28 * (1 - k);
+    let a = k * (l === latest ? 1 : 0.4), x, y;
+    if (who === 'A') { x = W / 2; y = H * 0.84; if (t > T.B_SHOOT) { const d = sstep(T.B_SHOOT, T.B_SHOOT + 1.0, t); a *= 1 - d; y += d * 160; } }
+    else { const hp = toScreen(V(0, 2.25, -24.0)); x = hp[0]; y = hp[1] - 30; }
+    text(l.text, x, y, 58 * pop, who === 'A' ? `rgba(243,199,125,${a})` : `rgba(191,224,255,${a})`);
+  }
+}
+
+// ---------- 一帧 ----------
+const _c = new THREE.Color();
+function render(tOut) {
+  renderStory(D.storyT(clamp(tOut, 0, DUR)));
+}
+function camAt(t) { const c = camAtFilm(D.storyT(clamp(t, 0, DUR))); return { p: c.pos.toArray(), l: c.look.toArray(), fov: c.fov, roll: c.roll }; }   // 开源版：给共用播放器的标准格式
+const CAM_STD = camAt;
+function renderStory(t) {
+  t = clamp(t, 0, SDUR);
+  const cam = camAt === CAM_STD ? camAtFilm(t) : (c => ({ ...camAtFilm(t), pos: V(...c.p), look: V(...c.l), fov: c.fov, roll: 0 }))(camAt(t));
+  const m = sstep(T.MORPH0 + 0.4, T.MORPH0 + 2.6, t);           // 森林 → 宇宙：背景慢慢黑下去
+  const fade = 1 - sstep(T.MORPH0 + 0.4, T.MORPH0 + 2.4, t);     // 树、地面、尸体慢慢隐去
+  const hFade = 1 - sstep(T.M_DIS + 0.1, T.M_DIS + 0.7, t);      // 活着的人：身体换成光点
+  const L = flashL(t);
+  // 雾、背景、环境光；镜头升高后雾变薄，看得见远处的山
+  _c.copy(FOG).lerp(FOG_LIT, clamp(L, 0, 1)).lerp(SPACE, m).multiplyScalar(1 - 0.85 * sstep(T.DARK0, SDUR, t));
+  scene.fog.color.copy(_c); scene.background.copy(_c);
+  scene.fog.density = lerp(0.045, 0.0004, sstep(T.MORPH0 + 0.4, T.MORPH0 + 2.4, t)) * lerp(1, 0.5, sstep(T.KID_SHOOT, T.CUT_REVEAL, t)) * lerp(1, 0.6, sstep(T.CHAIN0, T.MORPH0, t));
+  const hLit = sstep(T.M_GLOW, T.M_DIS + 0.1, t);                // 活着的人先亮起来
+  matHd.userData.rimK.value = 0.1 + 1.1 * sstep(T.KID_SHOOT, T.CUT_REVEAL, t);   // 被照亮后轮廓要亮，手机上也看得出一个个人形 matH.userData.rimK.value = matHd.userData.rimK.value + 2.4 * hLit;
+  matH.userData.rim.value.set(0x9db6e6).lerp(new THREE.Color(0xe8f0ff), hLit);
+  hemi.intensity = (0.55 + 0.9 * clamp(L, 0, 1.5)) * (1 - m); moon.intensity = 1.1 * (1 - m);
+  for (const mt of FADE) mt.opacity = fade;
+  matH.opacity = hFade; gunMat.opacity = Math.min(fade, hFade);
+  const forestOn = fade > 0.002;
+  trunks.visible = branches.visible = bushes.visible = ground.visible = kidBush.visible = rock.visible = forestOn;
+  const canK = fade;
+  canMat.userData.k.value = canK; canopy.visible = canK > 0.003; beamMat.uniforms.uK.value = 0.05 * canK;
+  // 人物
+  pose(A, stateA(t)); A.root.visible = forestOn;
+  
+  const bs = stateB(t); pose(B, bs); B.root.visible = t > T.B_ENTER - 0.5 && forestOn;
+  B.slung.visible = B.pack2.visible = false;
+  // B 吃下去：一圈金光从脚扫到头，之后轮廓一直带点金色
+  const pw = t - T.B_POWER, pulse = Math.exp(-Math.pow((pw - 0.3) / 0.28, 2)), gold = sstep(T.B_POWER, T.B_POWER + 0.3, t);
+  matB.userData.rim.value.set(0x9db6e6).lerp(new THREE.Color(0xffc870), gold); matB.userData.rimK.value = 0.12 + 1.4 * pulse + 0.22 * gold;
+  goldRing.visible = pw > 0 && pw < 0.75 && forestOn;
+  goldRing.visible = pw > 0 && pw < 0.52 && forestOn;   // 升到头顶就散开，不停在头上（不像光环）
+  if (goldRing.visible) { goldRing.position.set(0, 0.05 + 2.75 * ease3(pw / 0.45), bs.z); goldRing.rotation.set(Math.PI / 2, 0, 0); goldRing.scale.setScalar(1.1 - 0.35 * pw + 0.7 * sstep(0.36, 0.52, pw)); goldRing.material.opacity = Math.min(1, pw / 0.08) * (1 - sstep(0.36, 0.52, pw)); }
+  fxGoldSparks(t, pw, bs.z, forestOn);
+  const bChest = B.torso.localToWorld(V(0, 0.45, 0));
+  goldGlow.visible = pulse > 0.02; goldGlow.position.copy(bChest); goldGlow.scale.setScalar(3.2 * pulse); goldGlow.material.opacity = 0.7 * pulse;
+  goldLight.position.copy(bChest); goldLight.intensity = 30 * pulse;
+  FX_FOV = cam.fov;
+  const cs = stateC(t); pose(KID, cs); KID.root.visible = forestOn;
+  KID.root.updateMatrixWorld(true); kidFx(t, cs, fade, forestOn);
+  const grow = sstep(T.EAT, T.GROW1, t) * (1 - sstep(KID_SHOT, KID_SHOT + 0.8, t));
+  matKid.userData.rim.value.set(0x9db6e6).lerp(new THREE.Color(0x8ff0ff), grow); const surge = T.SURGES.reduce((a, x) => a + Math.exp(-Math.pow((t - x) / 0.09, 2)), 0);   // 每一下猛长，全身一闪
+  matKid.userData.rimK.value = 0.1 + 1.1 * sstep(T.CUT_AIM, T.CUT_AIM + 0.25, t) + 0.9 * grow + 1.6 * surge;
+  for (const h of HUNT) { h.root.visible = t > T.KID_SHOOT && forestOn && (h.o.mat === matHd || hFade > 0.002); if (h.root.visible) pose(h, stateH(h, t)); }
+  // 满林都是亮着的眼睛：小孩那一枪照亮后，每个猎人的两只眼睛反着光（和草丛里那两只眼睛呼应）；死了就灭
+  const heA = sstep(T.KID_SHOOT + 0.05, T.KID_SHOOT + 0.5, t) * (1 - sstep(T.M_GLOW, T.M_GLOW + 0.4, t));
+  HUNT.forEach((h, k) => {
+    const f = fallOf(D.firstShotAt(h.d.id) + 0.03, t), a = heA * (1 - sstep(0, 0.25, f)) * (0.85 + 0.15 * Math.sin(t * 3 + h.d.ph)), es = HEYES[k];
+    es.forEach((e, i) => { e.visible = a > 0.01 && h.root.visible; if (!e.visible) return; h.root.updateMatrixWorld(true); e.position.copy(h.head.localToWorld(V(0.035 * (i ? 1 : -1), 0.11, -0.09))); e.scale.setScalar(0.42 * h.d.s * a); });
+  });
+  const tor = torchAt(t); pose(TM, stateTM(t)); TM.root.visible = t < 9;
+  // 火把：一开场就点着，人在石头后面，先只看得见火光照亮周围
+  const on = sstep(T.GLOW0 - 0.25, T.GLOW0 + 0.3, t) * (1 - sstep(T.SHOT1 + 0.9, T.SHOT1 + 2.2, t)) * (tor.ground ? 0.75 : 1);
+  const fl = 0.82 + 0.1 * Math.sin(t * 31) + 0.08 * Math.sin(t * 13.7 + 1);
+  flame.position.copy(tor.p).add(V(0, 0.12, 0)); flame.scale.set(0.32 * on * fl, 0.55 * on * fl, 1);
+  flameHalo.position.copy(flame.position); flameHalo.scale.setScalar(2.4 * on * fl);
+  torchLight.position.copy(tor.p).add(V(0, 0.25, 0)); torchLight.intensity = 110 * on * fl;
+  // 枪火：最近一次开枪点亮那盏灯；枪口与弹道用小池子
+  let best = null; for (const f of FIRES) if (t >= f.t && t < f.t + 0.5 && (!best || f.t > best.t)) best = f;
+  if (best) { const k = Math.exp(-(t - best.t) / (best.big ? 0.12 : 0.06)); flashLight.position.copy(best.p0); flashLight.color.set(best.cyan ? 0xaaf4ff : 0xffe6c4); flashLight.intensity = (best.big ? 9000 : 1500) * best.I * k * fade; }
+  else flashLight.intensity = 0;
+  const act = FIRES.filter(f => t >= f.t && t < f.t + 0.32).slice(-5);
+  MUZ.forEach((s, i) => { const f = act[i]; if (!f) { s.visible = false; return; } s.visible = true; s.position.copy(f.p0); s.scale.setScalar((f.big ? 3.5 : 1.6) * Math.exp(-(t - f.t) / 0.05)); s.material.color.copy(f.col).lerp(WHITE_C, 0.6); });
+  TRACERS.forEach((m3, i) => {
+    const f = act[i]; if (!f) { m3.visible = false; return; }
+    const dt = t - f.t, k = Math.min(1, dt / 0.05), d = f.p1.clone().sub(f.p0);
+    m3.visible = true; m3.position.copy(f.p0); m3.quaternion.setFromUnitVectors(V(0, 1, 0), d.clone().normalize()); m3.scale.set(f.big ? 4 : 1, d.length() * k, f.big ? 4 : 1);
+    m3.material.opacity = (1 - dt / 0.32) * fade; m3.material.color.copy(f.col).lerp(WHITE_C, 0.35);
+  });
+  hitRender(t, fade, cam.pos, cam.fov);
+  // 灵草：地下先亮 → 茎钻出来 → 叶子一片片展开 → 顶上结果；摘走后枯掉
+  const sp = t - T.SPROUT0, g = sstep(T.SPROUT0 + 0.25, T.SPROUT0 + 1.4, t), wither = 1 - sstep(T.PICK + 0.4, T.EAT + 1.0, t);
+  herb.visible = sp > 0.2 && wither > 0.01 && forestOn;
+  if (herb.visible) {
+    stem.scale.set(1, Math.max(0.001, HERB_H * g), 1); herbMat.opacity = wither;
+    for (const lf of LEAVES) { const k = sstep(T.SPROUT0 + lf.t0, T.SPROUT0 + lf.t0 + 0.5, t); lf.pv.position.y = lf.hh * HERB_H * g; lf.l.rotation.z = lerp(1.3, 0.25, k) + 0.3 * (1 - wither); lf.pv.scale.setScalar(Math.max(0.001, k)); }
+  }
+  soilGlow.visible = sp > 0 && sp < 2.5 && forestOn;
+  if (soilGlow.visible) { soilGlow.position.set(D.FRUIT[0], 0.06, D.FRUIT[2]); soilGlow.scale.setScalar(0.9 * sstep(0, 0.3, sp) * (1 - 0.6 * g) + 0.05 * Math.sin(t * 9)); soilGlow.material.opacity = 0.8 * (1 - sstep(1.4, 2.5, sp)); }
+  const ripe = sstep(T.SPROUT0 + 1.05, T.SPROUT0 + 1.55, t);
+  KID.root.updateMatrixWorld(true);
+  let fp = null;
+  const top = V(D.FRUIT[0], HERB_H * g + 0.05, D.FRUIT[2]), kHand = KID.arms[1].hand.getWorldPosition(V(0, 0, 0));
+  if (t < T.EAT + 0.25 && ripe > 0.01) fp = top.lerp(kHand, sstep(T.PICK - 0.12, T.PICK + 0.12, t));   // 手够到果子 → 摘下来跟着手走
+  fruit.visible = !!fp && forestOn; if (fp) { fruit.position.copy(fp); fruit.scale.setScalar(t < T.PICK ? ripe : 1); }
+  fruitGlow.visible = fruit.visible; if (fp) { fruitGlow.position.copy(fp); fruitGlow.scale.setScalar((0.45 + 0.05 * Math.sin(t * 5)) * (t < T.PICK ? ripe : 1)); fruitGlow.material.opacity = 0.8; }
+  const chest = KID.torso.localToWorld(V(0, 0.4, 0));
+  const g2 = 0.5 * Math.sin(Math.PI * clamp((t - T.EAT0 - 0.4) / 0.9, 0, 1));   // 吃了 B 给的东西：身上微微一亮、长一点
+  kidGlow.position.copy(chest); kidGlow.scale.setScalar((2.2 * grow + 1.2 * g2 + 1.6 * surge) * (1 + 0.15 * Math.sin(t * 9))); kidGlow.visible = grow + g2 > 0.01;
+  const herbL = herb.visible || soilGlow.visible ? (0.8 + 4 * g) * wither : 0;
+  cyanLight.position.copy(fp && fruit.visible ? fp : (herb.visible ? V(D.FRUIT[0], 0.4, D.FRUIT[2]) : chest)); cyanLight.intensity = herbL + (fruit.visible ? 2.5 : 0) + 60 * grow + 45 * surge;
+  // B 蹲着翻吃的时，背后草丛里亮起两只眼睛（只看得见眼睛，看不清是什么）：眨一下、往旁边瞟一下，B 一抬头就缩回去；求饶时眼里含光
+  const peekA = sstep(T.KID_PEEK, T.KID_PEEK + 0.5, t) * (1 - sstep(T.RUSTLE - 0.15, T.RUSTLE, t)), begA = cs.beg * (0.8 + 0.2 * Math.sin(t * 13));
+  const blink = 1 - 0.95 * (1 - sstep(0, 0.07, Math.abs(t - T.EYES_BLINK))), shift = 0.07 * sstep(T.EYES_SHIFT, T.EYES_SHIFT + 0.25, t);
+  EYES.forEach((e, i) => {
+    const a = peekA > begA ? peekA : begA; e.visible = a > 0.01; if (!e.visible) return; const sd = i ? 1 : -1;
+    if (peekA > begA) { e.position.set(D.BUSH_KID[0] + KID_TO_B[0] * 0.4 + -KID_TO_B[1] * (0.045 * sd + shift), 0.47, D.BUSH_KID[2] + KID_TO_B[1] * 0.4 + KID_TO_B[0] * (0.045 * sd + shift)); e.scale.set(0.13 * a, 0.13 * a * blink, 1); e.material.depthTest = false; }
+    else { e.position.copy(KID.head.localToWorld(V(0.035 * sd, 0.14, -0.12))); e.scale.setScalar(0.07 * a); e.material.depthTest = true; }
+  });
+  // A 发现 B：A 眼里一闪；B 从雾里出来时两只眼睛反光
+  { const ga = t - T.A_SPOT; AGLINT.visible = ga > 0 && ga < 0.5 && forestOn;
+    if (AGLINT.visible) { pose(A, stateA(t)); A.root.updateMatrixWorld(true); AGLINT.position.copy(A.head.localToWorld(V(0, 0.13, -0.11))); const k = Math.sin(Math.PI * Math.min(1, ga / 0.5)); AGLINT.scale.setScalar(0.55 * k * (1 + 0.15 * Math.sin(ga * 40))); AGLINT.material.rotation = ga * 1.5; AGLINT.material.opacity = k; }
+    const be = sstep(T.A_SPOT + 0.35, T.A_SPOT + 0.6, t) * (1 - sstep(T.CUT_OTS - 0.3, T.CUT_OTS + 0.4, t)) * (forestOn ? 1 : 0);
+    pose(B, bs); B.root.updateMatrixWorld(true);
+    BEYES.forEach((e, i) => { e.visible = be > 0.01 && t < T.B_SHOOT; if (!e.visible) return; const sd = i ? 1 : -1; e.position.copy(B.head.localToWorld(V(0.04 * sd, 0.12, -0.1))); e.scale.setScalar(0.22 * be * (0.85 + 0.15 * Math.sin(t * 9))); e.material.opacity = be; });
+  }
+  // 吃的：B 从 A 的包里翻出来、吃掉一半；剩下的后来抛给小孩
+  pose(B, bs); B.root.updateMatrixWorld(true);
+  const bHand = B.arms[1].hand.getWorldPosition(V(0, 0, 0));
+  let foodP = null, foodS = 1;
+  if (t > T.FOOD_TAKE && t < T.B_POWER) { foodP = bHand; foodS = 1 - 0.45 * sstep(T.B_EAT, T.B_POWER, t); }
+  else if (t > T.FOOD - 0.3 && t < T.EAT0 + 0.75) {
+    const k = clamp((t - T.FOOD) / 0.6, 0, 1), p0 = anchorOf('B', T.FOOD, 'chest').add(V(0, -0.35, -0.2)), p1 = anchorOf('C', T.FOOD + 0.6, 'chest');
+    foodP = t < T.FOOD ? bHand : p0.lerp(p1, k); if (t >= T.FOOD) foodP.y += Math.sin(Math.PI * k) * 1.7;   // 远远地抛过去，一道弧
+    if (t > T.FOOD + 0.6) foodP = anchorOf('C', t, 'chest').add(V(0, 0.18, -0.05));
+    foodS = 0.55; pose(B, bs); pose(KID, cs);
+  }
+  food.visible = foodGlow.visible = !!foodP && forestOn;
+  if (foodP) { food.position.copy(foodP); food.scale.setScalar(foodS); foodGlow.position.copy(foodP); const fly = t > T.FOOD && t < T.FOOD + 0.6 ? 1 : 0; foodGlow.scale.setScalar((0.5 + 0.6 * fly) * foodS); foodGlow.material.opacity = 0.55 + 0.35 * fly; }   // 飞在半空时亮一点，别成一个黑点
+  // 浮尘
+  const cp = cam.pos;
+  for (let i = 0; i < DUST.n; i++) {
+    const b = dustBase[i], j = i * 3;
+    DUST.pos[j] = cp.x + ((b[0] + 0.25 * Math.sin(t * 0.3 + b[3]) + 7) % 14 + 14) % 14 - 7;
+    DUST.pos[j + 1] = ((b[1] + t * 0.05 + 0.1 * Math.sin(t * 0.5 + b[3])) % 5 + 5) % 5;
+    DUST.pos[j + 2] = cp.z + ((b[2] + 0.25 * Math.cos(t * 0.27 + b[3]) + 7) % 14 + 14) % 14 - 7;
+    DUST.size[i] = 0.035; const a = 0.5 * fade; DUST.col[j] = 0.56 * a; DUST.col[j + 1] = 0.64 * a; DUST.col[j + 2] = 0.78 * a;
+  }
+  ptsDirty(DUST);
+  // 星系：活着的人化成的 + 深处本来就有的（位置在着色器里算）；每个星系一团软光晕。片尾越拉越远，整体慢慢暗下去
+  const uScale = H / (2 * Math.tan(cam.fov * Math.PI / 360)), dk = 1 - 0.8 * sstep(T.DARK0, SDUR - 0.3, t);
+  galMat.uniforms.uT.value = t; galMat.uniforms.uScale.value = uScale; galMat.uniforms.uK.value = dk;
+  GALS.visible = t > T.M_DIS - 0.1;
+  HALO.p.visible = t > T.M_GLOW; HALO.mat.uniforms.uScale.value = uScale; HALO.mat.uniforms.uAlpha.value = dk * lerp(1, 2.2, sstep(T.IMPACT, T.TITLE, t));
+  if (HALO.p.visible) {
+    SYS.forEach((s, i) => {
+      const p = sysPos(s, t), j = i * 3, deep = s.kind === 'deep';
+      let a, sz;
+      if (deep) { a = sstep(T.M_FORM - 0.2 + s.delay * 2.4, T.M_FORM + 0.8 + s.delay * 2.4, t); sz = s.gr * 0.7; }
+      else if (s.kind === 'layer') { a = sstep(s.app, s.app + 1.2, t) * HK[s.type]; sz = s.gr * (s.type === 'lone' ? 1.6 : 0.6); }
+      else {   // 人身上的光：先亮成一团，散开时变淡，成形后成了星系中心的晕
+        const form = sstep(T.M_FORM, T.BLOOM0 + 0.6, t);
+        a = sstep(T.M_GLOW, T.M_DIS, t) * lerp(1 - 0.6 * sstep(T.M_DIS, T.M_FORM, t), HK[s.type], form); sz = lerp(2.4 * s.hs, sysScale(s, t) * 0.6, form);
+      }
+      const dt = t - s.die; if (dt > 0) { a *= (1 - sstep(0.1, 1.1, dt)) + 7 * Math.exp(-dt / 0.12); sz *= 1 + 2.5 * Math.exp(-dt / 0.25); }
+      const hb = 0.16 * a * s.br * (deep && !(dt > 0) ? 0.3 : 1);   // 深处星系本身有贴图了，晕只留一点
+      HALO.pos[j] = p.x; HALO.pos[j + 1] = p.y; HALO.pos[j + 2] = p.z; HALO.size[i] = sz; HALO.col.set([hb * s.halo[0], hb * s.halo[1], hb * s.halo[2]], j);
+    });
+    ptsDirty(HALO);
+  }
+  // 整片太空慢慢显出来
+  const sky = [[STARS, T.M_FORM - 0.3, T.M_FORM + 1.8], [CONST, T.BLOOM0, T.MORPH1 + 0.6], [FAR, T.BLOOM0, T.MORPH1 + 1]];
+  { const a = sstep(T.M_FORM + 0.3, T.MORPH1, t) * dk; MW.visible = a > 0.003; MW.material.opacity = 0.42 * a;
+    const an = sstep(T.M_FORM + 0.2, T.MORPH1 + 0.5, t) * dk; for (const o of NEBS) { o.visible = an > 0.003; o.material.opacity = 0.75 * an; } }
+  // 贴图星系：深处的陆续浮现；被打中的一亮、胀开、熄掉
+  SYS.forEach(s => {
+    if (!s.obj) return;
+    const deep = s.kind === 'deep'; let a = deep ? sstep(T.M_FORM - 0.2 + s.delay * 2.4, T.M_FORM + 0.8 + s.delay * 2.4, t) : sstep(T.BLOOM0 + 0.3, T.MORPH1, t), sc = 1;
+    const dt = t - s.die; if (dt > 0) { a *= (1 - sstep(0.05, 1.1, dt)) + 1.5 * Math.exp(-dt / 0.12); sc = 1 + 0.8 * sstep(0, 1.1, dt); }
+    a *= dk * s.br; s.obj.visible = a > 0.003; if (!s.obj.visible) return;
+    s.obj.position.copy(sysPos(s, t)); s.obj.material.opacity = Math.min(1, 0.9 * a);
+    const size = (deep ? s.size : s.size / s.gr * sysScale(s, t)) * sc;
+    if (s.sprite) s.obj.scale.setScalar(size); else { s.obj.quaternion.copy(s.q).multiply(_qy.setFromAxisAngle(Y1, 0.1 * Math.max(0, t - T.M_FORM))); s.obj.scale.setScalar(size); }
+  });
+  entObjRender(t, dk); warRender(t, dk); triRender(t, dk);
+  for (const P of [WCLOUD, WBURST]) P.mat.uniforms.uScale.value = uScale;
+  for (const [P, a, b] of sky) { const al = sstep(a, b, t) * dk; P.p.visible = al > 0.002; P.mat.uniforms.uAlpha.value = al; P.mat.uniforms.uScale.value = uScale; }
+  // 光束：化开途中和太空里的连锁（瞬间连上）+ 炸完之后星系之间的互射（光束飞过去）
+  let nb = 0;
+  const beam = (a, b, k0, k1, la) => { if (nb >= NBEAM) return; la *= dk; beamPos.set([lerp(a.x, b.x, k0), lerp(a.y, b.y, k0), lerp(a.z, b.z, k0), lerp(a.x, b.x, k1), lerp(a.y, b.y, k1), lerp(a.z, b.z, k1)], nb * 6); beamCol.set([0.25 * la, 0.35 * la, 0.45 * la, 0.8 * la, 0.92 * la, la], nb * 6); nb++; };
+  // 光矛：后拉途中那阵星际战争。粗、亮、飞过去要 0.22 秒，头上一团光，打中后一闪 + 一圈冲击环
+  let li = 0;
+  for (const s of D.SHOTS) {
+    if (!s.lance || li >= LANCES.length) continue; const dt = t - s.t; if (dt < 0 || dt > 1.2) continue;
+    const L0 = LANCES[li++], a = sysById[s.from], b = sysById[s.to]; if (!a || !b) continue;
+    const A = sysPos(a, t).clone(), Bp = sysPos(b, t).clone(), k1 = Math.min(1, dt / 0.22), k0 = Math.max(0, k1 - 0.55) + (dt > 0.22 ? (dt - 0.22) / 0.25 : 0);
+    const P0 = A.clone().lerp(Bp, Math.min(1, k0)), P1 = A.clone().lerp(Bp, k1), d = P1.clone().sub(P0), w = Math.max(0.08, 0.0035 * P1.distanceTo(cam.pos));
+    L0.m.visible = k0 < 1 && d.length() > 0.01; if (L0.m.visible) { L0.m.position.copy(P0); L0.m.quaternion.setFromUnitVectors(Y1, d.clone().normalize()); L0.m.scale.set(w, d.length(), w); L0.m.material.opacity = dk; }
+    L0.head.visible = dt < 0.3; if (L0.head.visible) { L0.head.position.copy(P1); L0.head.scale.setScalar(w * 14); }
+    const ht = dt - 0.22; L0.fl.visible = L0.ring.visible = ht > 0;
+    if (ht > 0) { const r = b.gr * 2.4; L0.fl.position.copy(Bp); L0.fl.scale.setScalar(r * (1.1 * Math.exp(-ht / 0.12) + 0.3 * Math.exp(-ht / 0.5))); L0.fl.material.opacity = dk;
+      L0.ring.position.copy(Bp); L0.ring.lookAt(cam.pos); L0.ring.scale.setScalar(r * (0.2 + 1.2 * (1 - Math.exp(-ht * 3)))); L0.ring.material.opacity = 0; L0.ring.visible = false; }   // v13：不再画冲击环
+  }
+  for (; li < LANCES.length; li++) { const L0 = LANCES[li]; L0.m.visible = L0.head.visible = L0.fl.visible = L0.ring.visible = false; }
+  for (const s of D.SHOTS) {
+    if (!s.space || s.lance || t < s.t || t > s.t + 0.45) continue;
+    const a = sysById[s.from], b = sysById[s.to]; if (!a || !b) continue;
+    const dt = t - s.t, pa = sysPos(a, t).clone(), pb = sysPos(b, t).clone(); if (s.morph) { pa.y += 0.3; pb.y += 0.3; }
+    beam(pa, pb, 0, Math.min(1, dt / 0.1), (1 - dt / 0.45) * (s.side ? 0.6 : 1));
+  }
+  for (const s of D.GAL_SHOTS) {
+    const dt = t - s.t; if (dt < 0 || dt > 0.75) continue;
+    const a = sysById[s.from], b = sysById[s.to], k = Math.min(1, dt / 0.4);
+    beam(sysPos(a, t).clone(), sysPos(b, t).clone(), Math.max(0, k - 0.4), k, dt < 0.4 ? 1 : 1 - (dt - 0.4) / 0.35);
+  }
+  for (let k = nb; k < NBEAM; k++) { beamPos.fill(0, k * 6, k * 6 + 6); beamCol.fill(0, k * 6, k * 6 + 6); }
+  beamGeo.attributes.position.needsUpdate = beamGeo.attributes.color.needsUpdate = true; spaceBeams.visible = nb > 0;
+  // 广播的恒星：一直在那儿，镜头经过它之后才进画；炸掉后没了
+  const bt = t - T.IMPACT, starOn = t > T.MORPH1 && bt < 0.05;
+  starCore.visible = starHalo.visible = CORONA.p.visible = starOn;
+  const cf = cam.pos.clone(), camR = V(0, 0, 0), camU = V(0, 0, 0);
+  { const fw = cam.look.clone().sub(cam.pos).normalize(); camR.crossVectors(fw, V(0, 1, 0)).normalize(); camU.crossVectors(camR, fw).normalize(); }
+  if (starOn) {
+    let pul = 1 + 0.06 * Math.sin(t * 5) + 0.5 * sstep(T.PHOTOID0, T.IMPACT, t);
+    for (const R0 of RIPPLES) if (t > R0.t0 && R0.t0 < T.IMPACT) pul += 0.4 * Math.exp(-(t - R0.t0) / 0.14);   // 每发一圈，太阳亮一下：信号是借太阳放大发出去的
+    starCore.position.copy(STAR); starCore.scale.setScalar(5 * pul); starHalo.position.copy(STAR); starHalo.scale.setScalar(13 * pul); starHalo.material.opacity = 0.35;
+    CORONA.mat.uniforms.uScale.value = uScale; CORONA.mat.uniforms.uAlpha.value = 1;
+    corona.forEach(([d, ph, sp], i) => { const k = (ph + t * 0.25 * sp) % 1, r0 = 1.6 + 7 * k; CORONA.pos.set([STAR.x + d.x * r0, STAR.y + d.y * r0, STAR.z + d.z * r0], i * 3); CORONA.size[i] = 0.5; const b = 0.35 * (1 - k); CORONA.col.set([b, b * 0.85, b * 0.6], i * 3); });
+    ptsDirty(CORONA);
+  }
+  // 行星：绕着太阳转；光粒打中太阳后，冲击波扫到哪颗，哪颗就被掀走、碎掉
+  const ringR = bt > 0 ? 3 + 140 * (1 - Math.exp(-bt * 1.2)) : 0;
+  for (const P of PLANETS) {
+    const on = t > T.MORPH1; P.orbit.visible = on && bt < 0.8; P.sp.visible = false; if (!on) continue;
+    if (P.orbit.visible) { P.orbit.position.copy(STAR); P.orbit.quaternion.copy(ORB.q); P.orbit.scale.setScalar(P.r); P.orbit.material.opacity = 0.16 * (1 - sstep(0, 0.6, bt)) * dk; }
+    const a = P.ph + P.w * (Math.min(t, T.IMPACT) - T.STAR_PASS), hit = bt > 0 && ringR > P.r, rr = hit ? ringR * 1.02 : P.r, fa = hit ? Math.exp(-(bt - Math.log(1 - (P.r - 3) / 140) / -1.2) / 0.35) : 1;
+    if (fa < 0.01) continue;
+    P.sp.visible = true; P.sp.position.copy(STAR).addScaledVector(ORB.e1, Math.cos(a) * rr).addScaledVector(ORB.e2, Math.sin(a) * rr);
+    P.sp.scale.setScalar(1.9 * P.sz * (hit ? 1 + 2.5 * (1 - fa) : 1)); P.sp.material.opacity = (hit ? fa * 1.3 : 0.95) * dk;
+  }
+  // 波纹：一圈圈往外扩，越远越淡；炸掉之后已经发出去的还在往外走
+  for (const R0 of RIPPLES) {
+    const age = t - R0.t0; R0.m.visible = age > 0 && age < 4.5 && R0.t0 < T.IMPACT;
+    if (!R0.m.visible) continue;
+    R0.m.position.copy(STAR); R0.m.lookAt(cf); R0.m.scale.setScalar(4 + 32 * age); R0.m.material.opacity = 0.55 * sstep(0, 0.15, age) * Math.exp(-age / 1.4) * dk;
+  }
+  // “有人吗？”：从恒星里浮出来，跟着波纹往外扩，字是一粒粒光点，带一点波纹的起伏；扩到后面慢慢散开、淡掉
+  const sa = t - T.SAY0; SAYP.p.visible = sa > 0 && sa < 4.2;
+  if (SAYP.p.visible) {
+    const w = 10 + 60 * (1 - Math.exp(-sa / 1.0)) + 8 * sa, al = sstep(0, 0.35, sa) * (1 - sstep(2.4, 4.2, sa)) * dk;
+    SAYP.mat.uniforms.uScale.value = uScale; SAYP.mat.uniforms.uAlpha.value = al;
+    SAY.forEach(([x, y, rr], i) => {
+      const rad = Math.hypot(x, y), wob = 0.012 * Math.sin(rad * 18 - sa * 9), sp = 1 + wob + 0.25 * sstep(2.0, 4.2, sa) * rr;
+      const ox = x * w * sp, oy = y * w * sp + w * 0.22;   // 字在恒星上方
+      SAYP.pos.set([STAR.x + camR.x * ox + camU.x * oy, STAR.y + camR.y * ox + camU.y * oy, STAR.z + camR.z * ox + camU.z * oy], i * 3);
+      SAYP.size[i] = w * 0.009; const b = 0.9 * (0.7 + 0.3 * Math.sin(rad * 18 - sa * 9)); SAYP.col.set([b * 0.8, b * 0.93, b], i * 3);
+    });
+    ptsDirty(SAYP);
+  }
+  // 光粒与爆炸
+  photoid.visible = photoidHead.visible = t > T.PHOTOID0 && t < T.IMPACT;
+  if (photoid.visible) {
+    const k = Math.pow(clamp((t - T.PHOTOID0) / (T.IMPACT - T.PHOTOID0), 0, 1), 1.6);
+    const p = BCAST.from.clone().lerp(STAR, k), dir = STAR.clone().sub(BCAST.from).normalize();
+    photoid.position.copy(p); photoid.quaternion.setFromUnitVectors(V(0, 1, 0), dir); photoid.scale.set(3, 10 + 40 * k, 3);
+    photoidHead.position.copy(p); photoidHead.scale.setScalar(4);
+  }
+  BOOM.p.visible = boomFlash.visible = bt > 0 && bt < 4; ringMesh.visible = bt > 0 && bt < 3;
+  if (BOOM.p.visible) {
+    for (let i = 0; i < BOOM.n; i++) {
+      const d = boomDir[i], j = i * 3, r = 75 * d[3] * (1 - Math.exp(-bt * 1.4));
+      BOOM.pos[j] = STAR.x + d[0] * r; BOOM.pos[j + 1] = STAR.y + d[1] * r; BOOM.pos[j + 2] = STAR.z + d[2] * r;
+      BOOM.size[i] = 0.5 + 0.4 * d[4]; const a = Math.exp(-bt / (0.7 + d[4])) * dk; BOOM.col[j] = a; BOOM.col[j + 1] = 0.7 * a; BOOM.col[j + 2] = 0.45 * a;
+    }
+    ptsDirty(BOOM);
+    boomFlash.position.copy(STAR); boomFlash.scale.setScalar(110 * Math.exp(-bt / 0.3) + 22 * Math.exp(-bt / 1.5));
+    ringMesh.position.copy(STAR); ringMesh.lookAt(cf); ringMesh.scale.setScalar(3 + 140 * (1 - Math.exp(-bt * 1.2))); ringMesh.material.opacity = Math.exp(-bt / 0.7);
+  }
+  // 机位
+  if (cam.shot >= 11) { camera.near = t < T.BLOOM0 ? 0.05 : 0.5; camera.far = 30000; } else { camera.near = 0.05; camera.far = 3000; }
+  camera.position.copy(cam.pos); camera.fov = cam.fov; camera.updateProjectionMatrix();
+  camera.up.set(Math.sin(cam.roll), Math.cos(cam.roll), 0); camera.lookAt(cam.look);
+  // 心跳：每一下"咚"镜头往里一顶、轻轻一震；越到开枪前越紧（画面边缘也跟着一下下收暗，见下面暗角）
+  const hb = t < T.CUT_PATHS ? D.heartAt(t) : 0, ten = tensionAt(t);
+  if (hb > 0.001) {
+    camera.fov = cam.fov * (1 - (0.03 + 0.03 * ten) * hb); camera.updateProjectionMatrix();
+    const amp = (0.0035 + 0.004 * ten) * hb * cam.fov / 40;
+    camera.rotateX(-amp * (0.8 + 0.4 * Math.sin(t * 61))); camera.rotateY(amp * 0.6 * Math.sin(t * 47 + 1));
+  }
+  gl.render(scene, camera);
+
+  // 2D 合成
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  ctx.drawImage(gl.domElement, 0, 0, W, H);
+  sctx.drawImage(gl.domElement, 0, 0, 480, 270);
+  s2.clearRect(0, 0, 480, 270); s2.filter = 'blur(5px)'; s2.drawImage(small, 0, 0); s2.filter = 'none';
+  ctx.globalCompositeOperation = 'screen'; ctx.globalAlpha = 0.5 + 0.25 * m; ctx.drawImage(small2, 0, 0, W, H);
+  ctx.globalCompositeOperation = 'overlay'; ctx.globalAlpha = 0.07;
+  const f = Math.floor(t * 24); ctx.save(); ctx.translate(-(f * 137 % 512), -(f * 241 % 512)); ctx.fillStyle = grainPat; ctx.fillRect(0, 0, W + 512, H + 512); ctx.restore();
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  const vg = ctx.createRadialGradient(W / 2, H / 2, H * (0.4 - 0.12 * ten - 0.1 * hb), W / 2, H / 2, H * (1.0 - 0.15 * ten - 0.08 * hb));
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, `rgba(0,0,0,${Math.min(0.95, 0.7 + 0.15 * ten + 0.2 * hb)})`); ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  if (hb * ten > 0.01) {   // 心跳那一下，四角泛一点暗红
+    const vr = ctx.createRadialGradient(W / 2, H / 2, H * 0.45, W / 2, H / 2, H * 1.05);
+    vr.addColorStop(0, 'rgba(70,0,10,0)'); vr.addColorStop(1, `rgba(70,0,10,${0.32 * hb * ten})`); ctx.fillStyle = vr; ctx.fillRect(0, 0, W, H);
+  }
+  // 冲击白闪
+  const wf = (t > T.KID_SHOOT ? 0.55 * Math.exp(-(t - T.KID_SHOOT) / 0.12) : 0) + (t > T.IMPACT ? 0.7 * Math.exp(-(t - T.IMPACT) / 0.18) : 0);
+  if (wf > 0.01) { ctx.fillStyle = `rgba(235,245,255,${wf})`; ctx.fillRect(0, 0, W, H); }
+  // 文字
+  const ta = sstep(T.TORCH_CALL, T.TORCH_CALL + 0.15, t) * (1 - sstep(T.SHOT1, T.SHOT1 + 0.08, t));
+  if (ta > 0) { const [x, y, vis] = toScreen(flame.position.clone().add(V(0, 0.75, 0))); if (vis) text('有人吗？', x, y, 46 * (1 + 0.25 * (1 - sstep(T.TORCH_CALL, T.TORCH_CALL + 0.15, t))), `rgba(255,200,130,${ta})`, 600); }
+  drawLines(t, cam.shot);
+  // 两条路那一刀是时间跳跃，画面构图又很像，直接切会像闪了一下——暗一下再亮，读成"过了一会儿"
+  const dip = 1 - sstep(0, 0.28, t < T.CUT_PATHS ? Math.max(0, D.SKIPS[1][0] - t) : t - T.CUT_PATHS); if (dip > 0.01) { ctx.fillStyle = `rgba(0,0,0,${0.92 * dip})`; ctx.fillRect(0, 0, W, H); }
+  // 开头角落淡淡一个小标题，点一下题
+  // 开场小标题：宋体 50px，手机上看得清；一闪点题，不挡后面的故事
+  const ct = 0.62 * sstep(0, 0.65, t) * (1 - sstep(1.55, 2.55, t));   // v22：用户在调节器里定的值——右上角，0–0.65 秒淡入，1.55–2.55 秒淡出
+  if (ct > 0.005) { ctx.save(); ctx.font = `900 50px "Songti SC", "STSong", serif`; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.letterSpacing = '14px';
+    ctx.shadowColor = 'rgba(0,0,0,0.95)'; ctx.shadowBlur = 18; ctx.fillStyle = `rgba(228,234,244,${ct})`; ctx.fillText('黑暗森林', 1500, 130); ctx.restore(); }
+  // 片名：不切黑，画面自己越拉越暗，片名直接浮现
+  // 片名先出 → 紧接着小字《三体》 → 下一期预告；不淡出，停在最后一帧
+  if (t > T.TITLE) drawGrowTitle(clamp((t - T.TITLE) / 2.0, 0, 1));
+  const st = sstep(T.TITLE + 1.7, T.TITLE + 2.1, t);
+  if (st > 0) text('《 三 体 》', W / 2, H / 2 + 5, 30, `rgba(200,204,214,${st})`, 400);
+  // 结尾一问：不解释概念，让观众自己回头找、到评论区说
+  const qa = sstep(T.TITLE + 2.2, T.TITLE + 2.6, t);
+  if (qa > 0) { text('这个故事里，藏着几条宇宙法则？', W / 2, H / 2 + 140, 40, `rgba(245,215,124,${qa})`, 400, '4px');
+    const qb = sstep(T.TITLE + 2.6, T.TITLE + 3.0, t); if (qb > 0) text('你看出了哪几条？评论区说说', W / 2, H / 2 + 198, 28, `rgba(200,204,214,${qb})`, 400, '3px'); }
+  const na = sstep(T.TITLE + 3.3, T.TITLE + 3.7, t);
+  if (na > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${0.33 * na})`; ctx.fillRect(W / 2 - 40 * na, H / 2 + 252, 80 * na, 1);
+    text('下 一 期', W / 2, H / 2 + 284, 20, `rgba(155,153,154,${na})`, 400);
+    const nb = sstep(T.TITLE + 3.5, T.TITLE + 3.9, t); if (nb > 0) text(NEXT_EP, W / 2, H / 2 + 336, 42, `rgba(191,230,255,${nb})`, 300, '16px');
+  }
+}
+
+// ---------- 预览播放（同 v1） ----------
+const snd = document.getElementById('snd'), barI = document.querySelector('#bar i');
+let cur = 0, last = performance.now(), playing = false;
+const hashT = /t=([\d.]+)/.exec(location.hash); if (hashT) cur = Math.min(+hashT[1], DUR);
+function loop(now) {
+  if (!snd.paused) cur = snd.currentTime; else if (playing) cur = Math.min(cur + (now - last) / 1000, DUR);
+  last = now; render(cur); barI.style.width = (cur / DUR * 100) + '%'; if (snd.ended || cur >= DUR) playing = false;
+  requestAnimationFrame(loop);
+}
+out.addEventListener('click', () => { playing = !playing; if (playing) { if (cur >= DUR) cur = 0; snd.currentTime = cur; snd.play().catch(() => {}); } else snd.pause(); });
+document.addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); out.click(); } });
+document.getElementById('bar').addEventListener('click', e => { cur = e.clientX / innerWidth * DUR; snd.currentTime = cur; });
+render(cur);
+requestAnimationFrame(loop);
+</script>
+<script src="播放设置.js"></script>
+</body>
+</html>

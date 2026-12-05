@@ -1,0 +1,634 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>水滴样片（Claude 版）v16</title>
+<style>
+  html, body { margin: 0; background: #000; height: 100%; overflow: hidden; }
+  #out { display: block; width: 100vw; height: 56.25vw; max-height: 100vh; max-width: 177.78vh; margin: auto; position: absolute; inset: 0; cursor: pointer; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; height: 6px; background: #222; cursor: pointer; }
+  #bar i { display: block; height: 100%; width: 0; background: #f4986a; }
+  #tip { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); color: #777; font: 13px sans-serif; }
+</style>
+</head>
+<body>
+<canvas id="out" width="1920" height="1080"></canvas>
+<div id="bar"><i></i></div>
+<div id="tip">点画面：带声音播放 / 暂停　·　点底部进度条：跳转</div>
+<audio id="snd" src="audio/水滴_Claude版音效_v15.wav" preload="auto"></audio>
+<script src="../lib/three.min.js"></script>
+<script src="水滴_Claude版_v8_数据.js"></script>
+<script>
+// 水滴样片（Claude 版）v5：十个镜头约 20 秒，每个镜头只负责一种感受（见 03_检查记录/水滴_Claude版_v5_分镜.md）。
+// v16 相对 v15：子弹时间里首舰加特写特效（接缝线、引擎冷光、入口熔边与反溅火星、舰壳波纹、出口火星束、发光裂纹、爆开碎片亮线），只这一艘；首舰整体升温与爆开白光压低；片尾“水滴”放大成主字、三行重排；开场“《三体》水滴”放大。其余同 v15（数据 v8、音效 v15）。
+// v15 相对 v14：第二幕停稳后转向用户指定的那艘舰（第 0 列第 8 行）：侧身、头指向画面里那艘舰；起步后真的朝它飞，边飞边缩小，镜头不再跟；T_GO+0.45 秒就切（空间跳切）；音效 v15（起步呼啸对准新切点）。
+// v14 相对 v13：第二幕停稳后直接朝左转（侧身朝左、往纵深偏 35°），起步也朝左飞，镜头跟着它；切到子弹时间后再按真实航线撞首舰（空间跳切）。数据与音效同 v13。
+// v13 相对 v12：第二幕改成正常飞行——4.0 秒起水滴沿头的方向飞到停驻点、减速停下，镜头跟着它；停稳后直接朝左转向真实航线；起步闪光、冲击环、震动加强，镜头延到 T_GO+0.5 秒才切，看得到它扎向方阵；音效 v13。
+// v12 相对 v11：第二幕机位与起步回到 v10；只改掉头方式：头在画面平面里从朝右经上方直接转到朝左，全程保持侧面，不再缩成圆。
+// v11 相对 v10：第二幕水滴直接转到真实航线、起步不再甩头（推拉变焦机位移到水滴左后方，舰阵仍在背景，水滴头朝右斜扎向方阵）；“《三体》水滴”移到左上方；下期预告提前到 19.2 秒。
+// v10 相对 v8：开场加“《三体》水滴”名牌线、片尾加“下一期：智子”；只改第一幕（0–2 秒）：机位、倒影参数（立方体 256、倒影银河 ×2.6、舰影不放大、水滴纯白）全用 v3 的，整幅三维画面水平翻转，头朝右；2 秒起与 v8 完全相同（数据、音效沿用 v8）。
+// v8 相对 v7：掉头后大体侧身、往方阵偏约 35°；起步后尾部发射推进光环（原著设定）；“只有两艘逃了出去”改为名牌线指向两艘逃离的舰；音效 v8。
+// v7 相对 v6：推拉变焦回到 v5 的机位（水滴停在方阵外边缘）；水滴在这里掉头，身体垂直于视线、圆头朝左对准画面左侧的方阵，起步瞬间再转向航线。
+// v6 相对 v5：开场特写改为头朝右（与后面飞行方向一致）；去掉开头淡入；推拉变焦改成侧后方，看得出它头对准方阵；“水银”改为“水滴”。数据与音效沿用 v5。
+// v5 相对 v3：余波压短；第一击分段子弹时间、首舰实体明暗；文字只留舰数和三句；水滴偏冷银蓝；直角转弯的尾迹留得更久。
+// 界面、合成、辉光、颗粒、播放沿用二向箔样片。render(t) 是画面时间 t 的纯函数，DUR 为总时长；
+// 世界里的一切按剧情时间 τ = WD.simT(t) 运动，第一击时 τ 最慢放到 1/120。舰队与航线数据在 水滴_Claude版_v8_数据.js（时间轴同 v5）。
+const DUR = WD.DUR;
+const W = 1920, H = 1080;
+
+// ---------- 工具（同二向箔）----------
+function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let x = Math.imul(seed ^ seed >>> 15, 1 | seed); x = x + Math.imul(x ^ x >>> 7, 61 | x) ^ x; return ((x ^ x >>> 14) >>> 0) / 4294967296; }; }
+const R = rng(20261022);
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const sstep = (a, b, x) => { const u = clamp((x - a) / (b - a), 0, 1); return u * u * (3 - 2 * u); };
+const lerp = (a, b, u) => a + (b - a) * u;
+const hex = h => [parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255];
+const v3 = { sub: (a, b) => a.map((v, i) => v - b[i]), add: (a, b, k = 1) => a.map((v, i) => v + b[i] * k), n: a => { const l = Math.hypot(...a); return a.map(v => v / l); }, x: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], mix: (a, b, k) => a.map((v, i) => v + b[i] * k), lerp: (a, b, k) => a.map((v, i) => v + (b[i] - v) * k), len: a => Math.hypot(...a) };
+function dirRand() { const u = R() * 2 - 1, th = R() * Math.PI * 2, s = Math.sqrt(1 - u * u); return [s * Math.cos(th), u, s * Math.sin(th)]; }
+const { COLS, ROWS, SX, SY, N, FLEE, T_FLEE, T_GO, P0, EXIT_CAM, dropAt, th: TH, te: TE, hd: HD, aliveAt, FIRST, simT, screenT } = WD;
+const { T_PASS, T_ORBIT, T_FLEESHOT, T_END } = WD;      // 水滴从收尾机位旁掠过的画面时刻；之后的余波、逃离、结尾字
+const A = WD.SLOW_A;                                    // 子弹时间锚点（画面时间）：穿透在 A+0.25，爆开约在 A+1.5
+const S4 = T_GO + 0.45, S4_0 = T_GO + 0.15,   // v13：第二幕延后才切（v15 为 T_GO+0.45）；子弹时间镜头的运镜仍按原起点 S4_0 计算，切过去的画面与 v12 相同
+      S5 = A + 2.2, S6 = screenT(WD.SEG_T[2]) + 0.75, S7 = screenT(WD.SEG_T[9]);   // 各镜头的起点
+const HEROES = [FIRST, FIRST + 1, FIRST + 2, FIRST + COLS, FIRST - COLS];   // 慢放时贴脸拍的几艘，多给细节
+
+// ---------- 战舰：一艘舰 = 一组点 ----------
+// kind 0 舰体 / 1 引擎 / 2 火球 / 3 航行灯 / 6 冲击环 / 7 尾焰；位置是舰体本地坐标，舰首朝 -z
+const GOLD = hex('#ccb182'), PALE = hex('#f2e2bf'), DARK = hex('#8a7a5c');
+function shipPoints(detail) {
+  const P = [], sp = (p, c, k, size, kind, nrm = [0, 0, 0]) => P.push([p, c.map(v => v * k), size, kind, nrm]);
+  const hullR = z => 0.27 * (z < -0.8 ? Math.sqrt(Math.max(0, 1 - ((z + 0.8) / 0.7) ** 2)) : 1);
+  const m = detail ? 60 : 1, sz = detail ? 0.034 : 0.11;
+  for (let i = 0; i < 80 * m; i++) {                     // 舰体：细长，舰首收尖，侧面有几道暗色分段
+    const z = -1.5 + 3 * R(), a = R() * Math.PI * 2, r = hullR(z), seam = Math.abs(((z + 1.5) * 4) % 1 - 0.5) < 0.04;
+    sp([Math.cos(a) * r, Math.sin(a) * r, z], seam ? DARK : GOLD, (0.55 + 0.3 * R()) * (detail ? 0.5 : 1), sz, 0, detail ? [Math.cos(a), Math.sin(a), 0] : undefined);
+  }
+  for (let i = 0; i < 14 * m; i++) sp([0, 0.27, -1.3 + 2.6 * R()], PALE, detail ? 0.35 : 0.7, sz * 0.9, 0);                       // 背脊亮线
+  for (let i = 0; i < 24 * m; i++) { const a = R() * Math.PI * 2, w = (R() - 0.5) * 0.12; sp([Math.cos(a) * 0.62, Math.sin(a) * 0.62, 0.35 + w], GOLD, detail ? 0.34 : 0.6, sz * 0.9, 0, detail ? [Math.cos(a), Math.sin(a), 0] : undefined); }   // 环形舱段
+  for (let i = 0; i < 4 * m; i++) { const a = (i % 4) * Math.PI / 2 + Math.PI / 4, u = R(); sp([Math.cos(a) * (0.27 + 0.35 * u), Math.sin(a) * (0.27 + 0.35 * u), 0.35], DARK, detail ? 0.4 : 0.6, sz, 0); }   // 环与舰体之间的支架
+  for (let i = 0; i < 10 * m; i++) sp([(R() - 0.5) * 0.18, 0.3 + 0.22 * R(), -0.5 + 0.35 * R()], PALE, detail ? 0.35 : 0.6, sz, 0);   // 舰桥
+  for (const s of [-1, 1]) for (let i = 0; i < 10 * m; i++) sp([s * (0.3 + 0.55 * R()), (R() - 0.5) * 0.03, 0.75 + 0.5 * R()], DARK, detail ? 0.4 : 0.6, sz, 0);   // 两侧散热板
+  if (detail) for (let i = 0; i < 160; i++) { const z = -1.2 + 2.6 * R(), a = (R() < 0.5 ? 0.15 : -0.15) + (R() < 0.5 ? 0 : Math.PI); sp([Math.cos(a) * hullR(z) * 1.02, Math.sin(a) * hullR(z) * 1.02, z], hex('#fff0cc'), 0.9, 0.035, 0); }   // 舷窗
+  if (detail) return P;
+  for (const [x, y] of [[0, 0], [0.13, 0.1], [-0.13, 0.1]]) for (let i = 0; i < 6; i++) { const a = R() * Math.PI * 2, r = 0.07 * Math.sqrt(R()); sp([x + Math.cos(a) * r, y + Math.sin(a) * r - 0.05, 1.55 + 0.15 * R()], hex('#ffd9a0'), 1.0, 0.24, 1); }   // 三个喷口
+  for (let i = 0; i < 10; i++) { const u = R(); sp([(R() - 0.5) * 0.12, (R() - 0.5) * 0.12, 1.8 + 2.4 * u * u], hex('#ffb070'), 0.35 * (1 - u), 0.2 + 0.25 * u, 7); }   // 尾焰
+  sp([0, 0, -1.55], hex('#ff6a50'), 1.2, 0.16, 3); sp([0, 0.66, 0.35], hex('#ffffff'), 1.0, 0.14, 3);   // 航行灯
+  for (let i = 0; i < 46; i++) sp(dirRand(), [1, 1, 1], 1, 0.9 + 0.9 * R(), 2);            // 火球：位置是单位方向，半径在着色器里随时间长大
+  for (let i = 0; i < 36; i++) { const a = i / 36 * Math.PI * 2; sp([Math.cos(a), 0, Math.sin(a)], [1, 1, 1], 1, 0.5, 6); }   // 冲击环
+  return P;
+}
+const BASE = shipPoints(false), DETAIL = shipPoints(true);
+const total = N * BASE.length + HEROES.length * DETAIL.length;
+const fN = new Float32Array(total * 3), fP = new Float32Array(total * 3), fCol = new Float32Array(total * 3), fSize = new Float32Array(total), fKind = new Float32Array(total), fShip = new Float32Array(total), fRnd = new Float32Array(total * 3);
+let o = 0;
+const emit = (s, [p, c, size, kind, nrm]) => { fN.set(nrm, o * 3); fP.set(p, o * 3); fCol.set(c, o * 3); fSize[o] = size; fKind[o] = kind; fShip[o] = s; fRnd.set([R(), R(), R()], o * 3); o++; };
+for (let s = 0; s < N; s++) for (const q of BASE) emit(s, q);
+for (const s of HEROES) for (const q of DETAIL) emit(s, q);
+// 每艘舰一个纹素：击穿时间、爆炸时间、穿透方向（逃离的舰击穿时间记 -1）
+const DATA = new Float32Array(N * 4);
+for (let i = 0; i < N; i++) { DATA[i * 4] = FLEE.includes(i) ? -1 : TH[i]; DATA[i * 4 + 1] = TE[i]; DATA[i * 4 + 2] = HD[i * 2]; DATA[i * 4 + 3] = HD[i * 2 + 1]; }
+
+// ---------- WebGL ----------
+const gl = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, alpha: false, powerPreference: 'high-performance' });
+gl.setPixelRatio(1); gl.setSize(W, H, false); gl.setClearColor(0x030305, 1);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, W / H, 0.05, 8000);
+const CUBE = 512, PX_CUBE = CUBE / 2;
+const pxOf = fov => (H / 2) / Math.tan(fov / 2 * Math.PI / 180);
+
+const dataTex = new THREE.DataTexture(DATA, N, 1, THREE.RGBAFormat, THREE.FloatType); dataTex.needsUpdate = true;
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(fP, 3));
+geo.setAttribute('aCol', new THREE.BufferAttribute(fCol, 3));
+geo.setAttribute('aSize', new THREE.BufferAttribute(fSize, 1));
+geo.setAttribute('aKind', new THREE.BufferAttribute(fKind, 1));
+geo.setAttribute('aShip', new THREE.BufferAttribute(fShip, 1));
+geo.setAttribute('aRnd', new THREE.BufferAttribute(fRnd, 3));
+geo.setAttribute('aNrm', new THREE.BufferAttribute(fN, 3));
+const uni = { uData: { value: dataTex }, uTime: { value: 0 }, uPx: { value: pxOf(40) }, uGain: { value: 1 }, uFleeT: { value: T_FLEE }, uHero: { value: 0 } };   // v16 uHero：子弹时间镜头里为 1
+const fleetMat = new THREE.ShaderMaterial({
+  uniforms: uni, transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+  vertexShader: `
+    attribute vec3 aCol, aRnd, aNrm; attribute float aSize, aKind, aShip;
+    uniform sampler2D uData; uniform float uTime, uPx, uGain, uFleeT, uHero;
+    varying vec3 vCol;
+    vec4 ship(float i) { return texture2D(uData, vec2((i + 0.5) / ${N}.0, 0.5)); }
+    float lit(float i, float ok) { float e = uTime - ship(i).y; return ok * step(0.0, e) * exp(-e * 2.2); }   // 邻舰爆炸照亮自己
+    void main() {
+      vec4 d = ship(aShip);
+      float th = d.x, te = d.y; vec3 D = vec3(d.z, d.w, 0.0);
+      float col = mod(aShip, ${COLS}.0), row = floor(aShip / ${COLS}.0);
+      vec3 C = vec3((col - ${(COLS - 1) / 2}) * ${SX}.0, (row - ${(ROWS - 1) / 2}) * ${SY}.0, 0.0);
+      C.y += 0.12 * sin(uTime * 0.7 + aShip * 1.3); C.z += 0.35 * sin(uTime * 0.4 + aShip * 2.1);   // 编队里轻微的漂动
+      vec3 p = position, c = aCol; float a = 1.0, sz = aSize;
+      bool engine = aKind > 0.5 && aKind < 1.5, plume = aKind > 6.5;
+      if (th < -0.5) {                                                   // 逃离的舰：引擎全开，朝 -z 加速
+        float u = max(uTime - uFleeT, 0.0); C.z -= 2.0 * u * u;
+        if (engine || plume) { float k = smoothstep(0.0, 1.0, u); c *= 1.0 + 4.0 * k; sz *= 1.0 + 2.5 * k; if (plume) p.z = 1.8 + (p.z - 1.8) * (1.0 + 5.0 * k); }
+      }
+      float e = uTime - te;
+      if (aKind > 1.5 && aKind < 2.5) {                                  // 火球：聚变堆爆开的一团光，先白后橙再散
+        if (e < 0.0) a = 0.0;
+        else {
+          float big = 0.8 + 1.4 * fract(aShip * 0.618);
+          p = position * (1.6 + 1.6 * aRnd.x) * big * (1.0 - exp(-e * 2.6));
+          c = mix(vec3(1.0, 0.32, 0.06), vec3(1.0, 0.92, 0.8), exp(-e * 1.5)) * 0.45;
+          a = exp(-e * 1.1) * smoothstep(0.0, 0.05, e);
+          sz *= big * (0.7 + 1.3 * (1.0 - exp(-e * 2.0)));
+        }
+      } else if (aKind > 5.5 && aKind < 6.5) {                           // 冲击环：聚变闪光推出的一圈冷白，比火球快得多
+        if (e < 0.0) a = 0.0;
+        else {
+          float tilt = (aRnd.x - 0.5) * 0.0 + (fract(aShip * 0.37) - 0.5) * 1.2;
+          p = vec3(position.x, position.z * sin(tilt), position.z * cos(tilt)) * 13.0 * (1.0 - exp(-e * 3.2));
+          c = vec3(0.75, 0.88, 1.0) * 0.7; a = exp(-e * 3.0) * smoothstep(0.0, 0.03, e);
+        }
+      } else {
+        if (dot(aNrm, aNrm) > 0.5) {                                    // 首舰近景的实体感：背面的点隐去，朝光的一面亮、背光面暗但留底
+          vec3 wn = aNrm, wp = C + p;
+          a *= smoothstep(-0.05, 0.3, dot(wn, normalize(cameraPosition - wp)));
+          c *= 0.4 + 1.1 * max(dot(wn, normalize(vec3(0.55, 0.62, 0.35))), 0.0);
+        }
+        if (length(D) > 0.5 && uTime > th) {                             // 被穿透：沿穿透线的点被带出去，伤口白热，整艘舰随后升温
+          float dt = (uTime - th) * (abs(aShip - ${FIRST}.0) < 0.5 ? 0.3 / max(te - th, 0.01) : 1.0);   // 首舰的升温在慢放里按比例展开
+          float near = 1.0 - smoothstep(0.08, 0.38, length(p - dot(p, D) * D));
+          p += D * near * (1.5 + 7.0 * aRnd.y) * (1.0 - exp(-dt * 6.0)) + (aRnd - 0.5) * near * dt * 3.0;
+          c = mix(c, vec3(1.0, 0.95, 0.9) * 2.5, near * exp(-dt * 2.5));
+          c += vec3(0.9, 0.45, 0.15) * smoothstep(0.0, 0.3, (uTime - th) * 0.3 / max(te - th, 0.01)) * (abs(aShip - ${FIRST}.0) < 0.5 ? 1.4 - uHero : 1.4);   // v16：首舰整体升温压低，让裂纹读得出来、爆开前不糊成白团
+        }
+        if (e < 0.0) {                                                   // 还活着：被附近的爆炸照亮
+          float L = lit(aShip - 1.0, step(0.5, col)) + lit(aShip + 1.0, step(col, ${COLS - 1.5})) + lit(aShip - ${COLS}.0, step(0.5, row)) + lit(aShip + ${COLS}.0, step(row, ${ROWS - 1.5}));
+          c += vec3(1.0, 0.5, 0.2) * min(L, 1.5) * 0.9;
+          if (plume) { a *= 0.6 + 0.4 * sin(uTime * 37.0 + aRnd.x * 40.0); }
+        } else {                                                         // 爆开：碎片向外飞，慢慢冷却成暗红余烬
+          vec3 rd = normalize(p + (aRnd - 0.5) * 0.9);
+          float v = 2.0 + 10.0 * aRnd.z * aRnd.z;
+          p += rd * v * (1.0 - exp(-e * 1.1)) / 1.1 + (aRnd - 0.5) * e * 0.5;
+          c = mix(vec3(0.95, 0.32, 0.08), vec3(1.0, 0.8, 0.55) * 1.3, exp(-e * 1.3));
+          if (engine || plume) c *= 0.0;
+          if (abs(aShip - ${FIRST}.0) < 0.5) c *= 1.0 - 0.5 * uHero;   // v16：子弹时间里首舰爆开不再整艘烧成白团，让碎片亮线和裂纹露出来（别的镜头不变）
+          a = (0.3 + 0.7 * exp(-e * 0.8)) * (1.0 - 0.55 * smoothstep(2.5, 7.0, e)) * (0.75 + 0.25 * sin(uTime * 3.0 + aRnd.x * 30.0));   // 余烬留得久一点，微微闪
+        }
+        if (aKind > 2.5 && aKind < 3.5 && e < 0.0) a *= 0.35 + 0.65 * step(0.75, fract(uTime * 0.8 + aRnd.x));   // 航行灯闪烁
+      }
+      vec4 mv = modelViewMatrix * vec4(C + p, 1.0);
+      gl_Position = projectionMatrix * mv;
+      float px = sz * uPx / max(-mv.z, 0.01);
+      gl_PointSize = a > 0.001 ? clamp(px, 1.0, 40.0) : 0.0;
+      vCol = c * a * uGain * min(px, 1.0) * min(1.0, pow(40.0 / max(px, 1.0), 2.0));   // 贴脸的点被截到 40 像素时同比减光，不糊成白团
+    }`,
+  fragmentShader: `
+    varying vec3 vCol;
+    void main() { vec2 c = gl_PointCoord - 0.5; float r2 = dot(c, c) * 4.0; if (r2 > 1.0) discard; gl_FragColor = vec4(vCol * exp(-r2 * 2.6), 1.0); }`,
+});
+const fleet = new THREE.Points(geo, fleetMat); fleet.frustumCulled = false; scene.add(fleet);
+
+// v16：子弹时间里首舰的特写特效，只给这一艘、只在镜头④里画（性能）。效果按画面时间 uS 展开，慢放里也看得清：
+// 舰体接缝线与引擎冷光 → 头部触舰时入口熔边、反溅火星、沿舰壳扩散的一圈波纹 → 尾部离舰时出口喷出火星 → 两处伤口长出发光裂纹，越烧越亮 → 爆开时碎片拖着亮线飞散
+// 用自己的随机数，不动 R 的序列（星空、尘埃位置与 v15 相同）
+const RH = rng(20261023), FD = [HD[FIRST * 2], HD[FIRST * 2 + 1], 0];
+const HERO_T = (() => {                                // 头部触舰 / 尾部离舰的画面时刻：水滴中心沿穿透方向离舰轴 ∓(舰体半径 + 水滴半长)
+  const C0 = WD.shipC(FIRST), s = tau => v3.sub(dropAt(tau).p, C0).reduce((a, v, i) => a + v * FD[i], 0);
+  const solve = d => { let lo = TH[FIRST] - 0.2, hi = TH[FIRST] + 0.2; for (let k = 0; k < 50; k++) { const m = (lo + hi) / 2; s(m) < d ? lo = m : hi = m; } return screenT((lo + hi) / 2); };
+  return { c: solve(-(0.27 + 0.42)), x: solve(0.27 + 0.42), e: screenT(TE[FIRST]) };
+})();
+const HX = { p: [], c: [], s: [], k: [], r: [], n: [], v: [], w: [] };
+const hAdd = (p, c, s, k, n = [0, 0, 0], v = [0, 0, 0], w = [0, 0]) => { HX.p.push(...p); HX.c.push(...c); HX.s.push(s); HX.k.push(k); HX.r.push(RH(), RH(), RH()); HX.n.push(...n); HX.v.push(...v); HX.w.push(...w); };
+const hullR = z => 0.27 * (z < -0.8 ? Math.sqrt(Math.max(0, 1 - ((z + 0.8) / 0.7) ** 2)) : 1);
+const onHull = (a, z, k = 1.02) => [Math.cos(a) * hullR(z) * k, Math.sin(a) * hullR(z) * k, z];
+for (let j = 0; j < 13; j++) { const z = -1.2 + j * 0.225; for (let i = 0; i < 110; i++) { const a = i / 110 * Math.PI * 2; hAdd(onHull(a, z), [1, 0.9, 0.72], 0.012, 0, [Math.cos(a), Math.sin(a), 0]); } }   // 0 环向接缝
+for (let j = 0; j < 10; j++) { const a = j / 10 * Math.PI * 2 + 0.31; for (let i = 0; i < 150; i++) { const z = -1.35 + 2.85 * i / 150; hAdd(onHull(a, z), [1, 0.9, 0.72], 0.011, 0, [Math.cos(a), Math.sin(a), 0]); } }   // 0 纵向板缝
+for (const [x, y] of [[0, 0], [0.13, 0.1], [-0.13, 0.1]]) for (let i = 0; i < 14; i++) hAdd([x, y - 0.05, 1.56 + 0.5 * i / 14], [0.55, 0.78, 1], 0.2 * (1 - i / 18), 1, [0, 0, 0], [0, 0, 0], [i / 14, 0]);   // 1 引擎冷光：喷口一团，往后拖一小段
+const WA = [Math.atan2(FD[1], FD[0]) + Math.PI, Math.atan2(FD[1], FD[0])];   // 入口、出口在舰壳上的方位角
+for (let w = 0; w < 2; w++) {
+  const crack = (u, z, hd, len, d, depth) => {         // 2 裂纹：在舰壳展开面上随机游走，偶尔分叉；d = 离伤口的路程
+    for (let s = 0; s < len; s += 0.008) {
+      hd += (RH() - 0.5) * 0.45; u += Math.cos(hd) * 0.008; z += Math.sin(hd) * 0.008; d += 0.008;
+      if (Math.abs(z) > 1.35) return;
+      const a = u / 0.27; hAdd(onHull(a, z, 1.03), [1, 0.5, 0.16], 0.02, 2, [Math.cos(a), Math.sin(a), 0], [0, 0, 0], [d, w]);
+      if (depth < 2 && RH() < 0.025) crack(u, z, hd + (RH() < 0.5 ? 1 : -1) * (0.5 + 0.5 * RH()), (len - s) * 0.55, d, depth + 1);
+    }
+  };
+  for (let i = 0; i < 9; i++) { const h = i / 9 * Math.PI * 2 + RH() * 0.5; crack(WA[w] * 0.27 + Math.cos(h) * 0.17, Math.sin(h) * 0.17, h, 0.45 + 0.85 * RH(), 0.17, 0); }
+  const W0 = onHull(WA[w], 0, 1.0), N0 = [Math.cos(WA[w]), Math.sin(WA[w]), 0], T0 = [-Math.sin(WA[w]), Math.cos(WA[w]), 0];
+  for (let i = 0; i < 160; i++) hAdd(W0, [1, 0.85, 0.6], 0.02, 3, N0, T0, [i / 160 * Math.PI * 2, w]);                    // 3 熔边：伤口一圈白热，随后冷成橙红
+  for (let i = 0; i < 260; i++) hAdd([WA[w], i / 260 * Math.PI * 2, 0], [0.7, 0.86, 1], 0.014, 4, [0, 0, 0], [0, 0, 0], [0, w]);   // 4 波纹：从伤口沿舰壳扩散的一圈冷光
+  const nS = w ? 380 : 240;
+  for (let i = 0; i < nS; i++) {                       // 5 火星：入口往回溅、出口顺着穿透方向喷出一大束；每颗 7 个点连成一道短亮线
+    const sp = w ? 0.55 : 0.75, dir = v3.n(v3.add(v3.add(FD.map(v => v * (w ? 1 : -1)), T0, (RH() - 0.5) * 2 * sp), [0, 0, 1], (RH() - 0.5) * 2 * sp)), v = (w ? 0.5 : 0.3) + (w ? 1.8 : 1.1) * RH() ** 2;
+    const t0 = RH() * (w ? 0.35 : 0.6);
+    for (let j = 0; j < 7; j++) hAdd(W0, [1, 0.88, 0.62], 0.014 * (1 - j / 10), 5, N0, dir.map(x => x * v), [j, t0 + w * 10]);
+  }
+}
+for (let i = 0; i < 180; i++) {                        // 6 爆开的碎片：从舰壳各处飞出，拖着亮线
+  const z = -1.4 + 2.8 * RH(), a = RH() * Math.PI * 2, p = onHull(a, z, 1.0), dir = v3.n(v3.add([Math.cos(a), Math.sin(a), 0], [RH() - 0.5, RH() - 0.5, RH() - 0.5], 1.2)), v = 3 + 11 * RH() ** 2;
+  for (let j = 0; j < 10; j++) hAdd(p, [1, 0.85, 0.6], 0.05 * (1 - j / 13), 6, [0, 0, 0], dir.map(x => x * v), [j, 0]);
+}
+const hGeo = new THREE.BufferGeometry();
+[['position', HX.p, 3], ['aCol', HX.c, 3], ['aSize', HX.s, 1], ['aKind', HX.k, 1], ['aRnd', HX.r, 3], ['aNrm', HX.n, 3], ['aV', HX.v, 3], ['aW', HX.w, 2]].forEach(([k, a, n]) => hGeo.setAttribute(k, new THREE.Float32BufferAttribute(a, n)));
+const heroUni = { uS: { value: 0 }, uTime: uni.uTime, uPx: uni.uPx, uGain: uni.uGain };
+const heroFX = new THREE.Points(hGeo, new THREE.ShaderMaterial({
+  uniforms: heroUni, transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+  vertexShader: `
+    attribute vec3 aCol, aRnd, aNrm, aV; attribute vec2 aW; attribute float aSize, aKind;
+    uniform float uS, uTime, uPx, uGain;
+    varying vec3 vCol;
+    const float TC = ${HERO_T.c.toFixed(4)}, TX = ${HERO_T.x.toFixed(4)}, TE = ${HERO_T.e.toFixed(4)}, SIM_TE = ${TE[FIRST].toFixed(5)};
+    float hullR(float z) { return 0.27 * (z < -0.8 ? sqrt(max(0.0, 1.0 - pow((z + 0.8) / 0.7, 2.0))) : 1.0); }
+    void main() {
+      float col = mod(${FIRST}.0, ${COLS}.0), row = floor(${FIRST}.0 / ${COLS}.0);
+      vec3 C = vec3((col - ${(COLS - 1) / 2}) * ${SX}.0, (row - ${(ROWS - 1) / 2}) * ${SY}.0, 0.0);
+      C.y += 0.12 * sin(uTime * 0.7 + ${FIRST}.0 * 1.3); C.z += 0.35 * sin(uTime * 0.4 + ${FIRST}.0 * 2.1);   // 与舰队着色器同一漂动
+      vec3 p = position, c = aCol, n = aNrm; float a = 1.0, sz = aSize;
+      float e = uTime - SIM_TE, k = aKind, tw = aW.y > 0.5 ? TX : TC, heat = smoothstep(tw, TE, uS);
+      if (k < 0.5) {                                                     // 接缝线：淡淡一层，伤口附近随升温变橙
+        a = 0.22 * (1.0 - smoothstep(0.0, 0.02, e));
+        c = mix(c, vec3(1.0, 0.5, 0.15) * 2.0, smoothstep(TC, TE, uS) * 0.6 * exp(-abs(position.z) * 1.5));
+      } else if (k < 1.5) {                                              // 引擎：慢慢呼吸，离舰后闪几下熄掉
+        float off = smoothstep(TX, TX + 0.6, uS);
+        a = 0.55 * (1.0 - aW.x) * (0.85 + 0.15 * sin(uS * 9.0 + aRnd.x * 6.0)) * (1.0 - off * (0.6 + 0.4 * step(0.5, fract(uS * 7.0))));
+        a *= 1.0 - off * off; n = vec3(0.0);
+      } else if (k < 2.5) {                                              // 裂纹：前锋从伤口往外爬，尖端最亮
+        float front = (0.17 + 1.25 * pow(heat, 0.7)) * step(tw, uS);
+        float tip = exp(-max(front - aW.x, 0.0) * 14.0);
+        a = step(aW.x, front) * (0.35 + 1.1 * heat + 1.6 * tip) * (1.0 - smoothstep(0.0, 0.05, e));
+        c = mix(vec3(1.0, 0.42, 0.1), vec3(1.0, 0.92, 0.75), tip);
+      } else if (k < 3.5) {                                              // 熔边：一圈白热，冷成橙红，临爆前再烧亮
+        float age = uS - tw, rr = 0.19 * (1.0 - exp(-age * 7.0)) + 0.012 * sin(aW.x * 9.0 + aRnd.y * 3.0);
+        p += (aV * cos(aW.x) + vec3(0.0, 0.0, 1.0) * sin(aW.x)) * rr;
+        a = step(0.0, age) * (0.9 * exp(-age * 1.8) + 0.5 + 0.8 * heat) * (1.0 - smoothstep(0.0, 0.05, e));
+        c = mix(vec3(1.0, 0.45, 0.12), vec3(1.0, 0.95, 0.85), exp(-age * 2.5));
+      } else if (k < 4.5) {                                              // 波纹：沿舰壳扩散变淡
+        float age = uS - tw, R = 1.7 * (1.0 - exp(-age * 1.6)), ang = position.x + R * cos(position.y) / 0.27, z = R * sin(position.y);
+        p = vec3(cos(ang) * hullR(z) * 1.04, sin(ang) * hullR(z) * 1.04, z); n = vec3(cos(ang), sin(ang), 0.0);
+        a = step(0.0, age) * 0.9 * exp(-age * 1.4) * (1.0 - smoothstep(1.3, 1.45, abs(z)));
+      } else if (k < 5.5) {                                              // 火星：亮头 + 渐暗的尾巴
+        float t0 = (aW.y > 5.0 ? TX - 10.0 : TC) + aW.y, age = uS - t0 - aW.x * 0.022;
+        p += aV * max(age, 0.0);
+        a = step(0.0, age) * exp(-max(age, 0.0) * 1.2) * (1.0 - aW.x / 7.0) * 1.6;
+        c = mix(vec3(1.0, 0.45, 0.12), vec3(1.0, 0.95, 0.8), exp(-max(age, 0.0) * 1.5)); n = vec3(0.0);
+      } else {                                                           // 碎片：按剧情时间飞，和舰队着色器的碎片同一速度曲线
+        float ee = max(e - aW.x * 0.01, 0.0), es = uS - TE - aW.x * 0.02;   // 慢放里剧情时间几乎不走，另加一段按画面时间的位移，碎片才看得出在飞
+        p += aV * ((1.0 - exp(-ee * 1.1)) / 1.1 + 0.1 * max(es, 0.0));
+        a = step(0.0, es) * exp(-max(uS - TE, 0.0) * 1.1) * (1.0 - aW.x / 11.0) * 3.0;
+        c = mix(vec3(1.0, 0.4, 0.1), vec3(1.0, 0.95, 0.85), exp(-max(uS - TE, 0.0) * 1.5)); n = vec3(0.0);
+      }
+      if (dot(n, n) > 0.5) {                                            // 贴在舰壳上的：背面隐去、朝光面亮
+        vec3 wp = C + p;
+        a *= smoothstep(-0.05, 0.3, dot(n, normalize(cameraPosition - wp)));
+        if (k < 0.5) c *= 0.4 + 1.1 * max(dot(n, normalize(vec3(0.55, 0.62, 0.35))), 0.0);
+      }
+      vec4 mv = modelViewMatrix * vec4(C + p, 1.0);
+      gl_Position = projectionMatrix * mv;
+      float px = sz * uPx / max(-mv.z, 0.01);
+      gl_PointSize = a > 0.001 ? clamp(px, 1.0, 24.0) : 0.0;
+      vCol = c * a * uGain * min(px, 1.0);
+    }`,
+  fragmentShader: `
+    varying vec3 vCol;
+    void main() { vec2 c = gl_PointCoord - 0.5; float r2 = dot(c, c) * 4.0; if (r2 > 1.0) discard; gl_FragColor = vec4(vCol * exp(-r2 * 2.6), 1.0); }`,
+}));
+heroFX.frustumCulled = false; heroFX.visible = false; scene.add(heroFX);
+
+// 太空尘埃：编队周围极淡的微粒，只为让镜头一动就有前后层次（视差）
+const DU = { p: [], c: [] };
+for (let i = 0; i < 40000; i++) { DU.p.push(-420 + 760 * R(), -110 + 220 * R(), -260 + 380 * R()); const k = 0.04 + 0.08 * R(); DU.c.push(0.8 * k, 0.85 * k, k); }
+const dustGeo = new THREE.BufferGeometry();
+dustGeo.setAttribute('position', new THREE.Float32BufferAttribute(DU.p, 3)); dustGeo.setAttribute('aCol', new THREE.Float32BufferAttribute(DU.c, 3));
+const dust = new THREE.Points(dustGeo, new THREE.ShaderMaterial({
+  uniforms: { uPx: uni.uPx, uGain: uni.uGain }, transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+  vertexShader: `attribute vec3 aCol; uniform float uPx, uGain; varying vec3 vCol;
+    void main() { vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * mv; float px = 0.07 * uPx / max(-mv.z, 0.01); gl_PointSize = clamp(px, 1.0, 6.0); vCol = aCol * uGain * min(px, 1.0) * min(1.0, 6.0 / px); }`,
+  fragmentShader: `varying vec3 vCol; void main() { vec2 c = gl_PointCoord - 0.5; if (dot(c, c) > 0.25) discard; gl_FragColor = vec4(vCol, 1.0); }`,
+}));
+dust.frustumCulled = false; scene.add(dust);
+
+// ---------- 远景：星空与银河带（同二向箔的做法，简化）----------
+const SKY = { p: [], c: [], s: [] };
+const skyAdd = (d, col, k, size) => { SKY.p.push(d[0] * 3000, d[1] * 3000, d[2] * 3000); SKY.c.push(col[0] * k, col[1] * k, col[2] * k); SKY.s.push(size); };
+const GN = v3.n([0.25, 0.9, 0.35]), G1 = v3.n(v3.x(GN, [0, 0, 1])), G2 = v3.x(GN, G1);
+const gauss = () => (R() + R() + R() + R() - 2) * 0.866;
+for (let i = 0; i < 6000; i++) { const w = R(); skyAdd(dirRand(), w < 0.6 ? [1, 0.92, 0.82] : w < 0.85 ? [0.8, 0.88, 1] : [1, 0.7, 0.55], 0.2 + 0.7 * Math.pow(R(), 3), 1.2 + R() * 1.8); }
+for (let i = 0; i < 40000; i++) {
+  const phi = (R() * 2 - 1) * Math.PI, core = Math.exp(-((phi - 2.4) ** 2) / 0.3), beta = gauss() * (0.06 + 0.08 * core);
+  if (R() > 0.25 + 0.75 * core) continue;
+  const d = v3.n(v3.mix(v3.mix(G1.map(v => v * Math.cos(phi)), G2, Math.sin(phi)), GN, beta)), w = R();
+  skyAdd(d, w < 0.55 ? [1, 0.9, 0.78] : [0.85, 0.9, 1], 0.2 + 0.5 * Math.pow(R(), 3), 1.0 + R() * 1.2);
+  if (R() < 0.04) skyAdd(d, hex('#ffe6c4'), 0.012 + 0.02 * core, 40 + R() * 60);
+}
+const skyGeo = new THREE.BufferGeometry();
+skyGeo.setAttribute('position', new THREE.Float32BufferAttribute(SKY.p, 3));
+skyGeo.setAttribute('aCol', new THREE.Float32BufferAttribute(SKY.c, 3));
+skyGeo.setAttribute('aSize', new THREE.Float32BufferAttribute(SKY.s, 1));
+const skyMat = new THREE.ShaderMaterial({                // v5：星空亮度单独控制，倒影里不跟舰队一起提亮
+  uniforms: { uGain: { value: 1 }, uK: { value: 1 } }, transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+  vertexShader: `attribute vec3 aCol; attribute float aSize; uniform float uK; varying vec3 vCol;
+    void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_PointSize = aSize * uK; vCol = aCol; }`,
+  fragmentShader: `uniform float uGain; varying vec3 vCol;
+    void main() { vec2 c = gl_PointCoord - 0.5; float r2 = dot(c, c) * 4.0; if (r2 > 1.0) discard; gl_FragColor = vec4(vCol * uGain * exp(-r2 * 3.0), 1.0); }`,
+});
+const skyPts = new THREE.Points(skyGeo, skyMat); skyPts.frustumCulled = false; scene.add(skyPts);
+const glowTex = (stops) => { const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d'), g = x.createRadialGradient(64, 64, 0, 64, 64, 64); stops.forEach(([o, s]) => g.addColorStop(o, s)); x.fillStyle = g; x.fillRect(0, 0, 128, 128); return new THREE.CanvasTexture(c); };
+const SUN_DIR = v3.n([0.55, 0.32, 0.77]);                // 远处的太阳：在太阳系外缘只是一颗特别亮的星，给水滴一个高光
+const sunGlow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex([[0, 'rgba(255,244,225,1)'], [0.08, 'rgba(255,220,170,0.6)'], [0.35, 'rgba(255,170,90,0.08)'], [1, 'rgba(0,0,0,0)']]), transparent: true, depthTest: false, blending: THREE.AdditiveBlending }));
+sunGlow.scale.set(260, 260, 1); scene.add(sunGlow);
+
+// ---------- 水滴：泪滴曲线绕轴旋转成网格；立方体相机实时拍下四周当作倒影 ----------
+const HL = 0.42;                                         // 半长；真实比例下它比战舰小得多，这里放大到能看清
+const prof = []; let rmax = 0;
+for (let i = 0; i <= 96; i++) { const a = i / 96 * Math.PI, r = Math.sin(a) * Math.pow(Math.sin(a / 2), 1.5); rmax = Math.max(rmax, r); prof.push([r, Math.cos(a)]); }
+const dropGeo = new THREE.LatheGeometry(prof.map(([r, y]) => new THREE.Vector2(r / rmax * 0.42 * HL, y * HL)), 96);   // 头在 -y（圆），尾在 +y（尖）
+dropGeo.computeVertexNormals();
+const cubeRT = new THREE.WebGLCubeRenderTarget(CUBE, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+const cubeCam = new THREE.CubeCamera(0.05, 8000, cubeRT); scene.add(cubeCam);
+const cubeRT3 = new THREE.WebGLCubeRenderTarget(256, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });   // v10 第一幕用 v3 的 256 立方体：星点相对更大，镜面上的银河更亮更密
+const cubeCam3 = new THREE.CubeCamera(0.05, 8000, cubeRT3); scene.add(cubeCam3);
+const drop = new THREE.Mesh(dropGeo, new THREE.MeshBasicMaterial({ envMap: cubeRT.texture, color: 0xdcecff }));
+const dropRim = new THREE.Mesh(dropGeo, new THREE.ShaderMaterial({                  // 冷白的边缘高光：轮廓永远比背景亮一线
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { uK: { value: 1 } },
+  vertexShader: `varying vec3 vN, vV; void main() { vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }`,
+  fragmentShader: `uniform float uK; varying vec3 vN, vV; void main() { float f = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 3.0); gl_FragColor = vec4(vec3(0.75, 0.9, 1.0) * f * 0.9 * uK, 1.0); }`,
+}));
+drop.add(dropRim); scene.add(drop);
+const halo = new THREE.Points(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0], 3)),
+  new THREE.PointsMaterial({ size: 70, sizeAttenuation: false, transparent: true, depthTest: false, blending: THREE.AdditiveBlending, map: glowTex([[0, 'rgba(225,242,255,0.95)'], [0.15, 'rgba(160,210,255,0.35)'], [1, 'rgba(0,0,0,0)']]) }));
+scene.add(halo);
+const TRAIL = 1200, trailPos = new Float32Array(TRAIL * 3), trailCol = new Float32Array(TRAIL * 3);   // 光尾：最近走过的路，越旧越淡
+const trailGeo = new THREE.BufferGeometry(); trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPos, 3)); trailGeo.setAttribute('color', new THREE.BufferAttribute(trailCol, 3));
+const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, depthTest: false, blending: THREE.AdditiveBlending }));
+trail.frustumCulled = false; scene.add(trail);
+
+// ---------- 镜头：九个镜头，硬切 ----------
+function spline(K, t) {                                // 同二向箔：三次 Hermite 样条
+  if (t <= K[0][0]) return K[0].slice(1);
+  if (t >= K[K.length - 1][0]) return K[K.length - 1].slice(1);
+  let i = 0; while (t > K[i + 1][0]) i++;
+  const a = K[i], b = K[i + 1], h = b[0] - a[0], u = (t - a[0]) / h;
+  const tan = j => { const p = K[Math.max(j - 1, 0)], q = K[Math.min(j + 1, K.length - 1)]; return q.slice(1).map((v, k) => (v - p[k + 1]) / (q[0] - p[0])); };
+  const ma = tan(i), mb = tan(i + 1), h00 = 2 * u ** 3 - 3 * u ** 2 + 1, h10 = u ** 3 - 2 * u ** 2 + u, h01 = -2 * u ** 3 + 3 * u ** 2, h11 = u ** 3 - u ** 2;
+  return a.slice(1).map((v, k) => h00 * v + h10 * h * ma[k] + h01 * b[k + 1] + h11 * h * mb[k]);
+}
+const keyed = K => t => { const q = spline(K, t); return { p: q.slice(0, 3), l: q.slice(3, 6), fov: q[6], roll: q[7] || 0 }; };
+const FC = WD.shipC(FIRST), ROW9 = WD.WP[1], WP2 = WD.WP[WD.WP.length - 2];
+const at = (c, d) => v3.add(c, d);
+const rel = (t, cp, lp, fov, roll) => [t, ...at(P0, cp), ...at(P0, lp), fov, roll];   // 以水滴停点为原点的关键帧
+const DZ = v3.n([-0.6, 0.15, -0.8]);                      // 推拉变焦的机位方向（v7 回到 v5：水滴停在方阵外边缘，舰阵在画面左边）
+const AIM_SIDE = v3.n([-DZ[2], 0, DZ[0]]), D1 = WD.dropAt(T_GO + 0.001).d;   // 垂直于视线、指向画面左边；第一段航线方向
+const AIM = v3.n(v3.add(AIM_SIDE.map(v => v * Math.cos(35 * Math.PI / 180)), D1, Math.sin(35 * Math.PI / 180)));   // 掉头后的朝向：大体侧身，往方阵那边偏约 35°
+// v12：掉头在推拉变焦的画面坐标里做——头的方向投到画面上，角度从朝右（约 11°）经上方转到朝左（约 175°），
+// 画面内长度与纵深分量平滑过渡；v10 走最短球面弧会经过“正对纵深”，水滴缩成圆，看着像先把头转向镜头
+// v13：第二幕的正常飞行。4.0 秒（镜头切入）起水滴从停驻点后方 5 个单位沿头的方向（+z）飞来，4.9 秒减速停稳；4.0 秒以前（开场、舰阵镜头）仍在停驻点，画面与 v12 相同
+// v14：4.9–5.5 秒直接朝左转到 AIM（画面里侧身朝左），起步也沿 AIM 飞、走的距离同真实航线；FAKE 只在第二幕里为真，
+// 切到子弹时间后所有位置（含光尾、推进光环）回到真实航线——空间上跳切一下
+const T_ARR = 4.9, T_AIM = 5.5, ARR_L = 5;
+// v15：方向改为用户在 5.9 秒画面里指的那艘舰（第 0 列第 8 行）。推拉变焦到最后视野只有约 10°，那艘舰在空间里只偏离视线约 4°，
+// 头若真对准它就成了背对镜头的圆；所以朝向取“画面里指向那艘舰、再往纵深偏 35°”（侧身可见），位置则真的朝那艘舰走（缩小、往它那边挪）
+let FAKE = false;
+const AIM_SHIP = 800, SHIP_P = v3.add(WD.shipC(AIM_SHIP), [0, 0, -1.55]), GO_CAM = v3.add(P0, DZ, 18);   // 舰首；起步时的机位（推拉变焦终点）
+const GF = v3.n(v3.sub(P0, GO_CAM)), GR = v3.n(v3.x(GF, [0, 1, 0])), GU = v3.x(GR, GF);
+const SHIP_SCR = (() => { const r = v3.sub(SHIP_P, GO_CAM), z = r.reduce((s, v, i) => s + v * GF[i], 0); return v3.n(v3.add(GR.map(v => v * r.reduce((s, w, i) => s + w * GR[i], 0) / z), GU, r.reduce((s, w, i) => s + w * GU[i], 0) / z)); })();
+const AIM2 = v3.n(v3.add(SHIP_SCR.map(v => v * Math.cos(35 * Math.PI / 180)), GF, Math.sin(35 * Math.PI / 180))), FLY2 = v3.n(v3.sub(SHIP_P, P0));
+function hoverAt(tau) {
+  if (tau >= T_GO) { const D = dropAt(tau); return FAKE ? { p: v3.add(P0, FLY2, v3.len(v3.sub(D.p, P0))), d: AIM2, v: D.v } : D; }
+  const u = clamp((tau - 4.0) / (T_ARR - 4.0), 0, 1), off = tau < 4.0 ? 0 : ARR_L * (1 - u) * (1 - u);
+  const k = sstep(T_ARR, T_AIM, tau), turn = new THREE.Quaternion().slerp(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), new THREE.Vector3(...AIM2)), k);
+  return { p: v3.add(P0, [0, 0, -off]), d: new THREE.Vector3(0, 0, 1).applyQuaternion(turn).toArray(), v: tau < T_ARR && tau >= 4.0 ? 2 * ARR_L * (1 - u) / (T_ARR - 4.0) : 0 };
+}
+// 每个镜头都在动：弧线、升降、推拉变焦、侧移、轻微的倾斜（roll），没有一个是正对着或平行着死拍的
+const SHOTS = [
+  // ① 0–2.0 冷开场（v6 机位放到左侧，头朝画面右边，和后面往右飞一致）：大特写，镜面里倒映着整支舰队；绕着它划弧，然后急速拉远——它只是舰墙前的一粒亮点（第一眼的钩子）
+  // v10：机位照搬 v3（站在水滴和舰队之间斜对圆头，尾尖在右），时间压进 0–2 秒；画面随后整幅水平翻转，成片里头朝右
+  [0, t => { const k = sstep(0, 1.0, t); return { p: at(P0, v3.lerp([0.3, 0.12, 1.05], [0.65, 0.3, 1.15], k)), l: at(P0, v3.lerp([0.05, 0, 0], [0, 0, 0], k)), fov: 32, roll: lerp(10, 6, k) }; }],   // 前 1 秒：斜前方慢慢绕，镜头一直盯住水滴
+  // 1.0–2.0 急速拉远：机位留在同一侧绕到水滴身后（v3 原路径会绕到另一侧，翻转后头又朝左），距离按指数拉开；注视点最后才移向舰墙，水滴始终在画面里
+  [1.0, t => { const k = sstep(1.0, 2.0, t), r = 1.35 * (32 / 1.35) ** k, az = lerp(29.5, 158, k) * Math.PI / 180, el = lerp(0.22, 0.18, k), w = k ** 8; return { p: at(P0, [r * Math.sin(az), r * el, r * Math.cos(az)]), l: at(P0, [26 * w, 0, 40 * w]), fov: lerp(32, 44, k), roll: lerp(6, 0, k) }; }],
+  // ② 2.0–4.0 升降横移：贴着舰阵正面掠过，近处舰体快速滑过（视差），一边升起一边后拉，两千艘铺满画面（规模）
+  [2.0, keyed([[2.0, -205, -6, -8, -175, -3, 4, 38, -9], [2.9, -160, 8, -16, -120, 0, 2, 40, -5], [4.0, -120, 45, -95, -20, 0, 0, 44, 0]])],
+  // ③ 4.0–6.05 推拉变焦：机位后退、焦距同步拉长，水滴大小不变，背后的舰阵越涨越大；它原地掉头，对准第 9 行（不安）
+  [4.0, (t, tau) => { const d = lerp(5, 18, sstep(4.0, 5.9, t)); return { p: at(P0, DZ.map(v => v * d)), l: tau < T_GO ? hoverAt(tau).p : P0,   // v15：飞来时镜头跟着；起步后镜头不动，看得到它朝那艘舰飞出去、缩小
+    fov: 2 * Math.atan(1.6 / d) * 180 / Math.PI, roll: lerp(0, -4, sstep(4.0, 5.9, t)) }; }],
+  // ④ 6.05–S5 子弹时间：俯拍第一艘舰并绕着它划弧，看它被穿透、伤口白热、整舰升温、爆开（细节）
+  [S4, t => { const k = sstep(S4_0, S5, t), a = lerp(-35, 20, k) * Math.PI / 180, r = lerp(3.4, 2.7, k); return { p: at(FC, [r * Math.sin(a), lerp(4.4, 3.4, k), -r * Math.cos(a)]), l: at(FC, [0.25, 0, 0.2]), fov: 34, roll: lerp(-6, 4, k) }; }],
+  // ⑤ S5–S6 向前推：镜头顺着第 9 行往前冲，追着一路烧向远方的爆炸（速度）
+  [S5, t => { const p = at(ROW9, [-9 + 30 * (t - S5), 4.5, -10]); return { p, l: at(p, [60, -5, 22]), fov: 40, roll: lerp(6, 3, sstep(S5, S6, t)) }; }],
+  // ⑥ S6–S7 弧线跟拍：和它并排高速飞行，同时从它身后绕到身前；整行舰体在运动模糊里掠过，直角转弯时机位被甩出去（冲击）
+  [S6, (t, tau) => { const b = lerp(-0.35, 0.4, sstep(S6, S7, t)), pl = dropAt(tau - 0.025).p; return { p: at(pl, [24 * Math.sin(b), 6, -24 * Math.cos(b)]), l: dropAt(tau).p, fov: 42, roll: 5 * Math.sin((t - S6) * 1.6) }; }],
+  // ⑦ S7–T_PASS 大摇臂下降：从方阵正上方降下来，看清它写在舰阵上的直角折线；最后它冲着镜头飞来，擦肩而过（全貌 + 正面冲击）
+  [S7, keyed([[S7, 60, 330, -300, 0, 0, 0, 40, -4], [T_PASS - 0.04, ...EXIT_CAM, ...WP2, 34, 0], [T_PASS + 0.3, ...at(EXIT_CAM, [-2, 1, 3]), ...WP2, 34, 2]])],
+  // ⑧ 余波：高处绕着燃烧的方阵转过，比 v3 快、短
+  [T_ORBIT, t => { const k = sstep(T_ORBIT, T_FLEESHOT, t), az = lerp(-125, -95, k) * Math.PI / 180, el = lerp(30, 22, k) * Math.PI / 180, r = lerp(440, 400, k); return { p: [r * Math.cos(el) * Math.cos(az), r * Math.sin(el), r * Math.cos(el) * Math.sin(az)], l: [0, -5, 0], fov: 38, roll: lerp(0, -3, k) }; }],
+  // ⑨ 逃离 + ⑩ 结尾字：在残骸里缓缓漂，远处两点尾焰正在逃离；随后压暗出结尾字（寂静）
+  [T_FLEESHOT, t => { const k = sstep(T_FLEESHOT, DUR, t); return { p: [lerp(-120, -132, k), lerp(32, 27, k), lerp(70, 60, k)], l: [lerp(-215, -224, k), -40, -120], fov: 44, roll: lerp(-3, 2, k) }; }],
+];
+const BLUR_AT = t => (t >= S6 && t < S7) || Math.abs(t - T_PASS) < 0.3 ? 5 : 1;   // 跟拍和掠过镜头时开运动模糊
+function camAt(t) { let i = 0; while (i + 1 < SHOTS.length && t >= SHOTS[i + 1][0]) i++; return SHOTS[i][1](t, simT(t)); }
+function shake(t) {                                    // 起步、第一艘爆开、掠过镜头时机位抖动（v13 起步加强只在第二幕内）
+  let e = 0; for (const [t0, a] of [[screenT(T_GO), t < S4 ? 1.4 : 0.5], [screenT(TE[FIRST]), 1.6], [screenT(TE[FIRST + 1]), 0.8], [T_PASS, 1.2]]) if (t > t0) e += a * Math.exp(-(t - t0) * 5);
+  return [e * Math.sin(t * 53), e * Math.sin(t * 47 + 2), e * Math.sin(t * 61 + 4)].map(v => v * 0.01);
+}
+
+// ---------- 2D 合成层（同二向箔）----------
+const out = document.getElementById('out'), ctx = out.getContext('2d');
+const acc = Object.assign(document.createElement('canvas'), { width: W, height: H }), ax = acc.getContext('2d');   // 运动模糊的累积画布
+const g1 = Object.assign(document.createElement('canvas'), { width: 480, height: 270 }), g1x = g1.getContext('2d');
+const g2 = Object.assign(document.createElement('canvas'), { width: 240, height: 135 }), g2x = g2.getContext('2d');
+const hud = Object.assign(document.createElement('canvas'), { width: W, height: H }), hx = hud.getContext('2d');
+const grains = [0, 1, 2, 3].map(k => { const c = Object.assign(document.createElement('canvas'), { width: 480, height: 270 }), x = c.getContext('2d'), im = x.createImageData(480, 270), r = rng(99 + k); for (let i = 0; i < im.data.length; i += 4) { const v = r() * 255; im.data[i] = im.data[i + 1] = im.data[i + 2] = v; im.data[i + 3] = 255; } x.putImageData(im, 0, 0); return c; });
+const SANS = '"PingFang SC", "Hiragino Sans GB", sans-serif', THIN = '"Helvetica Neue", "PingFang SC", sans-serif', MONO = 'Menlo, "SF Mono", monospace';
+const C_GREY = '#9b999a', C_DIM = '#6f6a69', C_GOLD = '#f5d77c', C_ORANGE = '#f4986a', C_ICE = '#bfe6ff';
+let FLIP = false;                                        // v10：第一幕整幅三维画面水平翻转，投影到屏幕的点跟着翻
+const project = p => { const v = new THREE.Vector3(...p).project(camera); return [(FLIP ? 1 - v.x : v.x + 1) / 2 * W, (1 - v.y) / 2 * H, v.z]; };
+
+// 文案（自写）
+const STAGES = [                                         // v5：全片只留三句，其余交给画面
+  { t: 1.4, end: 3.6, title: '两千艘战舰，对一颗水滴' },
+  { t: T_GO, end: S5 - 0.3, title: '然后，它动了' },
+];
+const stageAt = t => { let i = -1; STAGES.forEach((s, k) => { if (t >= s.t) i = k; }); return i; };
+function text(c, x, y, s, font, color, alpha, align = 'left', spacing = '0px') {
+  c.globalAlpha = alpha; c.font = font; c.fillStyle = color; c.textAlign = align; c.letterSpacing = spacing; c.fillText(s, x, y); c.letterSpacing = '0px';
+}
+function tag(p3, label, a, color = '#e8e2da', font = `600 40px ${SANS}`, s = 1, len = 150) {   // s = -1：折线往左上，字右对齐   // 名牌：一根折线 + 文字（v8 放大，用来指出两艘逃离的舰；v10 开场也用它标出水滴）
+  if (a <= 0) return; const [x, y, z] = project(p3); if (z > 1) return;
+  const L = len * sstep(0, 0.6, a);                       // 折线先长出来，字随后出现
+  hx.globalAlpha = a * 0.85; hx.strokeStyle = '#ffffff'; hx.lineWidth = 1.5;
+  hx.beginPath(); hx.moveTo(x + s * 16, y - 16); hx.lineTo(x + s * (16 + L * 0.5), y - 16 - L * 0.5); hx.lineTo(x + s * (16 + L * 1.3), y - 16 - L * 0.5); hx.stroke();
+  hx.shadowColor = 'rgba(0,0,0,0.85)'; hx.shadowBlur = 14;
+  text(hx, x + s * (28 + L * 1.3), y - 4 - L * 0.5, label, font, color, sstep(0.4, 1, a), s > 0 ? 'left' : 'right', '2px');
+  hx.shadowBlur = 0; hx.shadowColor = 'rgba(0,0,0,0)';
+}
+function fleePos(tau) {                                  // 两艘逃离舰的中点（与着色器里的逃离运动同一公式）
+  const u = Math.max(tau - T_FLEE, 0), c = FLEE.map(i => { const p = WD.shipC(i); return [p[0], p[1] + 0.12 * Math.sin(tau * 0.7 + i * 1.3), p[2] + 0.35 * Math.sin(tau * 0.4 + i * 2.1) - 2 * u * u]; });
+  return v3.lerp(c[0], c[1], 0.5);
+}
+
+function drawHud(t, tau) {                               // v5：只留右下角的舰数倒数和三句短字
+  hx.clearRect(0, 0, W, H);
+  for (const st of STAGES) {
+    const a = sstep(st.t, st.t + 0.35, t) * (1 - sstep(st.end - 0.3, st.end, t));
+    if (a > 0) { hx.shadowColor = 'rgba(0,0,0,0.85)'; hx.shadowBlur = 16; text(hx, 118, 960, st.title, `600 50px ${SANS}`, '#fff', a, 'left', '2px'); hx.shadowBlur = 0; hx.shadowColor = 'rgba(0,0,0,0)'; }
+  }
+  tag(v3.add(P0, [0, 0.16, 0]), '《三体》水滴', sstep(0.15, 0.75, t) * (1 - sstep(1.05, 1.3, t)), '#ffffff', `600 72px ${SANS}`, -1, 260);   // v16 字号 52→72   // v10：开场特写里用名牌线标出水滴，拉远前收掉；v11 折线往左上，字落在左上方空处
+  tag(fleePos(tau), '只有两艘逃了出去', sstep(T_FLEESHOT + 0.1, T_FLEESHOT + 0.9, t) * (1 - sstep(T_END - 0.4, T_END - 0.1, t)));
+  const n = aliveAt(tau), fa = sstep(2.0, 2.6, t), s = String(n);
+  text(hx, 1802, 900, '舰 队 剩 余', `400 17px ${SANS}`, C_GREY, fa, 'right', '4px');
+  text(hx, 1802 - 44, 972, s, `100 74px ${THIN}`, '#fff', fa, 'right');
+  text(hx, 1802, 972, '艘', `300 30px ${SANS}`, C_GOLD, fa, 'right');
+  hx.globalAlpha = fa; hx.fillStyle = '#ffffff22'; hx.fillRect(1500, 1000, 302, 2);
+  hx.fillStyle = C_ORANGE; hx.fillRect(1500, 1000, 302 * n / N, 2);
+  hx.fillStyle = '#fff'; [1500, 1802].forEach(xx => hx.fillRect(xx, 994, 1.5, 14));
+  hx.globalAlpha = 1;
+}
+
+function flashAt(p3, t0, t, color, radius, strength, decay) {
+  if (t < t0 - 0.03) return;
+  const k = Math.exp(-Math.max(t - t0, 0) * decay) * sstep(t0 - 0.03, t0, t) * strength;
+  if (k < 0.01) return;
+  const [fx, fy, fz] = project(p3); if (fz > 1) return;
+  const g = ctx.createRadialGradient(fx, fy, 0, fx, fy, radius);
+  g.addColorStop(0, `rgba(${color},1)`); g.addColorStop(0.1, `rgba(${color},0.55)`); g.addColorStop(1, `rgba(${color},0)`);
+  ctx.globalAlpha = k; ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+}
+
+// 画一帧三维画面（运动模糊时同一帧会在稍早的几个时刻各画一次）
+function drawGL(t) {
+  const tau = simT(t);
+  uni.uTime.value = tau; heroUni.uS.value = t;
+  const D = hoverAt(tau), Y = new THREE.Vector3(0, -1, 0), qOf = d => new THREE.Quaternion().setFromUnitVectors(Y, new THREE.Vector3(...d)), q = new THREE.Quaternion();
+  q.copy(qOf(D.d));                                                                   // v13：头始终朝飞行方向，停稳后的转向在 hoverAt 里；镜头跟着水滴
+  drop.position.set(...D.p); drop.quaternion.copy(q);
+  const moving = tau > T_GO;
+  for (let k = 0; k < TRAIL; k++) {
+    const tk = tau - k * 0.001, f = moving && tk > T_GO ? Math.pow(1 - k / TRAIL, 2) * 0.9 : 0;
+    trailPos.set(hoverAt(Math.max(tk, T_GO)).p, k * 3); trailCol.set([0.75 * f, 0.9 * f, f], k * 3);
+  }
+  trailGeo.attributes.position.needsUpdate = true; trailGeo.attributes.color.needsUpdate = true;
+  halo.position.set(...D.p);
+  halo.material.opacity = (0.35 + 0.5 * clamp(D.v / 300, 0, 1) * moving + 0.6 * Math.exp(-Math.max(tau - T_GO, 0) * 4) * moving) * uni.uGain.value;
+  const c = camAt(t), sh = shake(t), dist = Math.max(4, v3.len(v3.sub(c.p, c.l)));
+  camera.fov = c.fov; camera.updateProjectionMatrix();
+  camera.position.set(c.p[0] + sh[0] * dist, c.p[1] + sh[1] * dist, c.p[2] + sh[2] * dist);
+  camera.lookAt(...c.l); camera.rotateZ((c.roll || 0) * Math.PI / 180);
+  uni.uPx.value = pxOf(c.fov); skyMat.uniforms.uK.value = 1; skyMat.uniforms.uGain.value = uni.uGain.value;
+  skyPts.position.copy(camera.position); sunGlow.position.set(...v3.add(c.p, SUN_DIR, 2500));
+  sunGlow.material.opacity = 0.8 * uni.uGain.value;
+  dropRim.material.uniforms.uK.value = uni.uGain.value * (t >= S4 && t < S5 ? 2.2 : 1);   // 子弹时间里冷白轮廓更亮，镜面水滴始终最醒目
+  gl.render(scene, camera);
+  return { tau, D, c };
+}
+function updateCube(tau, op) {                        // 立方体相机：从水滴的位置拍一圈（水滴自己不进镜头）；op：第一幕，倒影参数全用 v3 的
+  const D = hoverAt(tau);
+  uni.uTime.value = tau;
+  drop.visible = halo.visible = trail.visible = false;
+  uni.uPx.value = op ? 128 : PX_CUBE * 3; skyMat.uniforms.uK.value = 0.6; skyMat.uniforms.uGain.value = uni.uGain.value * (op ? 2.6 : 0.35);   // 倒影里舰影画大一些、银河压暗，一眼认出是一排排战舰
+  skyPts.position.set(...D.p); sunGlow.position.set(...v3.add(D.p, SUN_DIR, 2500));
+  const g0 = uni.uGain.value; uni.uGain.value = g0 * 2.6;   // 倒影里的舰队更亮一些，镜面一眼看出映着什么
+  const cc = op ? cubeCam3 : cubeCam; cc.position.set(...D.p); cc.update(gl, scene);
+  drop.material.envMap = (op ? cubeRT3 : cubeRT).texture; drop.material.color.set(op ? 0xffffff : 0xdcecff);
+  uni.uGain.value = g0;
+  drop.visible = halo.visible = trail.visible = true;
+}
+
+function render(t) {
+  t = clamp(t, 0, DUR);
+  uni.uGain.value = (1 - 0.55 * sstep(T_END - 0.3, T_END + 0.4, t)) * (1 - sstep(DUR - 0.6, DUR - 0.05, t));
+  FLIP = t < SHOTS[2][0]; FAKE = t < S4;
+  heroFX.visible = t >= S4 && t < S5; heroUni.uS.value = t; uni.uHero.value = +heroFX.visible;   // v16：首舰特效只在子弹时间镜头里画
+  updateCube(simT(t), FLIP);
+  const nb = BLUR_AT(t);
+  let st;
+  if (nb > 1) {                                        // 运动模糊：快门 1/48 秒内画 nb 次取平均
+    ax.globalCompositeOperation = 'source-over';
+    for (let k = nb - 1; k >= 0; k--) { st = drawGL(t - k / 48 / nb); ax.globalAlpha = 1 / (nb - k); ax.drawImage(gl.domElement, 0, 0); }
+  } else { st = drawGL(t); ax.globalAlpha = 1; if (FLIP) ax.setTransform(-1, 0, 0, 1, acc.width, 0); ax.drawImage(gl.domElement, 0, 0); ax.setTransform(1, 0, 0, 1, 0, 0); }
+  const { tau, D } = st;
+
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1; ctx.filter = 'none';
+  ctx.drawImage(acc, 0, 0);
+  g1x.filter = 'blur(3px)'; g1x.clearRect(0, 0, 480, 270); g1x.drawImage(acc, 0, 0, 480, 270);
+  g2x.filter = 'blur(5px)'; g2x.clearRect(0, 0, 240, 135); g2x.drawImage(acc, 0, 0, 240, 135);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.75; ctx.drawImage(g1, 0, 0, W, H);
+  ctx.globalAlpha = 0.6; ctx.drawImage(g2, 0, 0, W, H);
+  if (tau > T_GO) {                                      // 推进光环（原著：水滴从尾部发射推进光环前进）：按剧情时间等距发射，子弹时间里看得最清楚
+    const RING = 0.006, k1 = Math.floor((tau - T_GO) / RING);
+    ctx.strokeStyle = 'rgb(160,205,255)'; ctx.lineWidth = 2; ctx.shadowColor = 'rgba(120,180,255,0.9)'; ctx.shadowBlur = 12;
+    for (let k = k1; k >= Math.max(0, k1 - 10); k--) {
+      const t0 = T_GO + k * RING, age = tau - t0, Dk = hoverAt(t0 + 1e-4), a = Math.exp(-age * 160) * uni.uGain.value; if (a < 0.02) continue;
+      const c = v3.add(Dk.p, Dk.d, -HL * 0.95), r = 0.06 + 45 * age, ax = Math.abs(Dk.d[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0], e1 = v3.n(v3.x(Dk.d, ax)), e2 = v3.x(Dk.d, e1);
+      ctx.globalAlpha = a; ctx.beginPath();
+      for (let j = 0; j <= 40; j++) { const th = j / 40 * Math.PI * 2, [x, y, z] = project(v3.add(v3.add(c, e1, r * Math.cos(th)), e2, r * Math.sin(th))); if (z > 1) { ctx.beginPath(); break; } j ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+      ctx.stroke();
+    }
+    ctx.shadowBlur = 0; ctx.shadowColor = 'rgba(0,0,0,0)';
+  }
+  if (tau > T_GO) {                                      // 光尾的屏幕版：远景里也看得清它的折线
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = 'rgb(205,232,255)'; ctx.shadowColor = 'rgba(150,205,255,0.9)'; ctx.shadowBlur = 10;
+    const pts = []; for (let k = 0; k < TRAIL; k += 4) { const tk = tau - k * 0.0012; if (tk <= T_GO) break; const [x, y, z] = project(hoverAt(tk).p); if (z > 1 || z < -1) break; pts.push([x, y, k / TRAIL]); }
+    for (let k = 1; k < pts.length; k++) { ctx.globalAlpha = 0.85 * (1 - pts[k][2]) ** 1.5 * uni.uGain.value; ctx.lineWidth = 2.2 * (1 - pts[k][2]) + 0.4; ctx.beginPath(); ctx.moveTo(pts[k - 1][0], pts[k - 1][1]); ctx.lineTo(pts[k][0], pts[k][1]); ctx.stroke(); }
+    ctx.shadowBlur = 0; ctx.shadowColor = 'rgba(0,0,0,0)';
+  }
+  if (t >= S7 && t < T_PASS) {                           // 大摇臂俯拍：整条走过的折线淡淡留在舰阵上，看清每一个直角
+    const s = sstep(S7, S7 + 0.4, t), pts = [];
+    for (let k = 1; k < WD.WP.length; k++) { if (WD.SEG_T[k - 1] >= tau) break; pts.push(k < WD.WP.length - 1 && WD.SEG_T[k] < tau ? WD.WP[k] : D.p); if (WD.SEG_T[k] >= tau) break; }
+    ctx.strokeStyle = 'rgb(205,232,255)'; ctx.lineWidth = 1.6; ctx.lineJoin = 'miter'; ctx.globalAlpha = 0.5 * s * uni.uGain.value; ctx.beginPath();
+    pts.map(project).forEach(([x, y], k) => k ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.stroke();
+  }
+  const [dx, dy, dz] = project(D.p);                    // 水滴的横向光芒：冷白一线，远景里一眼找到它
+  if (dz < 1 && dz > -1 && t < T_ORBIT && !(t >= S4 && t < S5)) {   // 子弹时间里不画横向光芒，让人看清水滴本体
+    const k = (0.25 + 0.35 * clamp(D.v / 400, 0, 1)) * uni.uGain.value, g = ctx.createLinearGradient(dx - 260, 0, dx + 260, 0);
+    g.addColorStop(0, 'rgba(170,215,255,0)'); g.addColorStop(0.5, 'rgba(225,242,255,1)'); g.addColorStop(1, 'rgba(170,215,255,0)');
+    ctx.globalAlpha = k; ctx.fillStyle = g; ctx.fillRect(dx - 260, dy - 1, 520, 2);
+  }
+  const burst = (aliveAt(tau - 0.25) - aliveAt(tau)) / 0.25;   // 爆炸越密，整个画面越被火光映暖
+  if (burst > 0) { const g = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, W * 0.6); g.addColorStop(0, 'rgba(255,140,60,1)'); g.addColorStop(1, 'rgba(255,140,60,0)'); ctx.globalAlpha = Math.min(0.08, burst / 5000); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); }
+  flashAt(P0, screenT(T_GO), t, '220,238,255', 1100, 1.0, 4);                 // 起步：一闪冷光（v13 加强）
+  const ga = t - screenT(T_GO);                                                  // v13 起步冲击环：从起步点炸开的两圈冷白
+  if (ga > 0 && ga < 0.45 && t < S4) { const [gx, gy, gz] = project(P0); if (gz < 1) { ctx.strokeStyle = 'rgb(200,228,255)'; ctx.shadowColor = 'rgba(140,195,255,0.9)'; ctx.shadowBlur = 18;
+    for (const [r0, sp, w] of [[30, 1500, 3], [10, 900, 1.5]]) { ctx.globalAlpha = (1 - ga / 0.45) ** 2 * 0.85 * uni.uGain.value; ctx.lineWidth = w; ctx.beginPath(); ctx.arc(gx, gy, r0 + sp * ga, 0, Math.PI * 2); ctx.stroke(); }
+    ctx.shadowBlur = 0; ctx.shadowColor = 'rgba(0,0,0,0)'; } }
+  flashAt(WD.shipC(FIRST), screenT(TE[FIRST]), t, '255,214,160', 1300, 0.7, 2.4);   // 第一艘爆开
+  flashAt(D.p, T_PASS, t, '225,242,255', 1600, 1.2, 5);                        // 从镜头边掠过
+  ctx.globalCompositeOperation = 'screen'; ctx.globalAlpha = 0.035; ctx.drawImage(grains[Math.floor(t * 30) % 4], 0, 0, W, H);
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 1.05);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.65)'); ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+  drawHud(t, tau);
+  ctx.globalAlpha = 1 - sstep(T_END - 0.3, T_END, t); ctx.drawImage(hud, 0, 0);
+  const ea = sstep(T_END, T_END + 0.5, t) * (1 - sstep(DUR - 0.5, DUR - 0.05, t));
+  if (ea > 0) {                                                      // 结尾字：同二向箔，上方暗底 + 阴影
+    const g = ctx.createLinearGradient(0, 60, 0, 440);   // v16：“水滴”放大成主字，上下两句小字夹着它
+    g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(0.3, 'rgba(0,0,0,0.6)'); g.addColorStop(0.7, 'rgba(0,0,0,0.6)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalAlpha = ea; ctx.fillStyle = g; ctx.fillRect(0, 60, W, 380);
+    ctx.shadowColor = 'rgba(0,0,0,0.9)'; ctx.shadowBlur = 18;
+    ctx.textAlign = 'center'; ctx.fillStyle = '#e6e6e6'; ctx.font = `300 44px ${SANS}`; ctx.letterSpacing = '14px';
+    ctx.fillText('它没有武器', W / 2 + 7, 160);
+    ctx.fillStyle = '#fff'; ctx.font = `500 132px ${SANS}`; ctx.letterSpacing = '6px'; ctx.fillText('水滴', W / 2 + 3, 305);
+    ctx.globalAlpha = ea * sstep(T_END + 0.5, T_END + 1.0, t); ctx.fillStyle = '#e6e6e6'; ctx.font = `400 40px ${SANS}`; ctx.letterSpacing = '12px'; ctx.fillText('它自己，就是武器', W / 2 + 6, 385);
+    ctx.shadowBlur = 0; ctx.shadowColor = 'rgba(0,0,0,0)'; ctx.letterSpacing = '0px'; ctx.globalAlpha = 1;
+  }
+  const na = sstep(19.2, 19.45, t) * (1 - sstep(DUR - 0.5, DUR - 0.05, t));   // v10：下期预告，位置同 v8 成片叠加的图层（4K 第 1450 行、居中），v11 提前到 19.2 秒（主句约 18.98 秒全显）
+  if (na > 0) {
+    ctx.globalAlpha = na; ctx.shadowColor = 'rgba(0,0,0,0.9)'; ctx.shadowBlur = 11; ctx.shadowOffsetY = 3.5;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.fillStyle = '#fafcff'; ctx.font = `400 55px ${SANS}`; ctx.fillText('下一期：智子', W / 2, 725);
+    ctx.shadowBlur = 0; ctx.shadowOffsetY = 0; ctx.shadowColor = 'rgba(0,0,0,0)'; ctx.textBaseline = 'alphabetic'; ctx.globalAlpha = 1;
+  }
+}
+
+// ---------- 预览播放（同二向箔）：点画面带声音播放，渲染工具会停掉这个循环 ----------
+const snd = document.getElementById('snd'), barI = document.querySelector('#bar i');
+let cur = 0, last = performance.now(), playing = false;
+function loop(now) {
+  if (!snd.paused) cur = snd.currentTime; else if (playing) cur = Math.min(cur + (now - last) / 1000, DUR);   // 没有声音文件时也能播
+  last = now; render(cur); barI.style.width = (cur / DUR * 100) + '%'; if (snd.ended || cur >= DUR) playing = false;
+  requestAnimationFrame(loop);
+}
+out.addEventListener('click', () => { playing = !playing; if (playing) { if (cur >= DUR) cur = 0; snd.currentTime = cur; snd.play().catch(() => {}); } else snd.pause(); });
+document.addEventListener('keydown', e => { if (e.code === 'Space') out.click(); });
+document.getElementById('bar').addEventListener('click', e => { cur = e.clientX / innerWidth * DUR; snd.currentTime = cur; });
+render(0);
+requestAnimationFrame(loop);
+</script>
+<script src="播放设置.js"></script>
+</body>
+</html>

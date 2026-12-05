@@ -1,0 +1,918 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三体奇观 · 人列计算机 v3</title>
+<style>
+  html, body { margin: 0; background: #000; height: 100%; overflow: hidden; }
+  #out { display: block; width: 100vw; height: 56.25vw; max-height: 100vh; max-width: 177.78vh; margin: auto; position: absolute; inset: 0; cursor: pointer; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; height: 6px; background: #222; cursor: pointer; }
+  #bar i { display: block; height: 100%; width: 0; background: #ffb27a; }
+  #tip { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); color: #777; font: 13px sans-serif; }
+</style>
+</head>
+<body>
+<canvas id="out" width="1920" height="1080"></canvas>
+<div id="bar"><i></i></div>
+<div id="tip">点画面：带声音播放 / 暂停　·　点底部进度条：跳转</div>
+<audio id="snd" src="audio/人列计算机音效_v3.wav" preload="auto"></audio>
+<script src="../lib/three.min.js"></script>
+<script src="人列计算机_v3_数据.js"></script>
+<script>
+// 三体奇观 · 人列计算机 v3 —— v2 + 金字塔改成石块砌的实体（阶梯、石缝、火光）、秦始皇站在塔顶；开场从他身后拉起，看出整座金字塔；计算段改运镜：贴着队列低空掠过（旗子一上一下）→ 爬升环绕到金字塔背后 → 落到秦始皇身后看日出（用户第二轮）
+// v2 —— v1 + 开场站在金字塔顶、秦始皇背影举剑下令；升空后的字改成“像蚁群一样被吸上了天 / 血液在真空里沸腾，化成一团团冰晶云”，飞起的人在真空里变成冰晶；加原创配乐（用户第一轮）
+// v1（三体Ⅰ第十八章）
+// 三千万秦军“成计算机队列”→ 俯冲到三个士兵：与门 → 拉起，计算启动，昼夜交替一年零四个月 → 日出准时到来，海潮般的欢呼
+// → 长焦推向太阳：后面还有两颗，三颗叠成一只眼睛 → 三日连珠，重力归零、反转，三千万人连同大地上的一切飞向太阳，地上留下电路印痕。
+// 单位：米。主板是边长 6 公里的正方形，中心在原点，金字塔在南边（+z），太阳从北边（-z）升起。render(t) 是画面时间 t 的纯函数。
+const DUR = JT.DUR;
+const W = 1920, H = 1080;
+
+// ---------- 工具（同阶梯计划）----------
+function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let x = Math.imul(seed ^ seed >>> 15, 1 | seed); x = x + Math.imul(x ^ x >>> 7, 61 | x) ^ x; return ((x ^ x >>> 14) >>> 0) / 4294967296; }; }
+const R = rng(20261105);
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const sstep = (a, b, x) => { const u = clamp((x - a) / (b - a), 0, 1); return u * u * (3 - 2 * u); };
+const lerp = (a, b, u) => a + (b - a) * u;
+const v3 = { sub: (a, b) => a.map((v, i) => v - b[i]), add: (a, b, k = 1) => a.map((v, i) => v + b[i] * k), n: a => { const l = Math.hypot(...a); return a.map(v => v / l); }, x: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], lerp: (a, b, k) => a.map((v, i) => v + (b[i] - v) * k), len: a => Math.hypot(...a), dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], mul: (a, k) => a.map(v => v * k) };
+function dirRand() { const u = R() * 2 - 1, th = R() * Math.PI * 2, s = Math.sqrt(1 - u * u); return [s * Math.cos(th), u, s * Math.sin(th)]; }
+const gauss = () => (R() + R() + R() + R() - 2) * 0.866;
+const deg = Math.PI / 180;
+const ease = k => k * k * k * (k * (k * 6 - 15) + 10);
+const elog = (a, b, k) => Math.exp(lerp(Math.log(a), Math.log(b), k));
+const rotY = (p, a) => [p[0] * Math.cos(a) + p[2] * Math.sin(a), p[1], -p[0] * Math.sin(a) + p[2] * Math.cos(a)];
+
+// ---------- 太阳、重力、光照（音效脚本用同样的时刻）----------
+const G = [JT.GX, 0, JT.GZ];
+const AZ = 0.1;                                            // 太阳方位：正北偏东一点
+function sunEl(t) {                                        // 太阳仰角（度）
+  if (t < JT.RISE0) return -3;
+  if (t < JT.CUT_F) return -1.5 + (t - JT.RISE0) * 0.85;
+  return -1.5 + (JT.CUT_F - JT.RISE0) * 0.85 + 37 * ease(sstep(JT.CUT_F, 40, t));   // 三日连珠：太阳升到正空（压缩）
+}
+const sunDir = t => { const e = sunEl(t) * deg; return [Math.sin(AZ) * Math.cos(e), Math.sin(e), -Math.cos(AZ) * Math.cos(e)]; };
+const DIRLIFT = v3.n([Math.sin(AZ) * 0.5, 1, -Math.cos(AZ) * 0.5]);   // 被吸起的方向：向上、朝着太阳
+const gravity = t => 1 - ease(sstep(JT.G0, JT.GZERO, t)) - 1.4 * sstep(JT.GZERO, 31.5, t);
+function light(t) {                                        // 0 黎明前 … 1 白天
+  let l = 0.26;
+  const env = sstep(JT.TL0, JT.TL0 + 0.4, t) * (1 - sstep(JT.TL1 - 0.45, JT.TL1, t));
+  l += 0.62 * env * (0.5 - 0.5 * Math.cos(2 * Math.PI * (t - JT.TL0) * 1.25));   // 延时：五个昼夜
+  l += 0.74 * sstep(JT.RISE0, JT.RISE0 + 2.2, t);
+  return Math.min(l, 1);
+}
+const atmos = t => 1 - sstep(JT.AIR0, JT.AIR1, t);       // 大气层被吸走
+// 计算机的“时钟”：延时段跑得快
+const CLOCK = (() => { const a = [0]; let c = 0; for (let i = 1; i <= DUR * 100 + 10; i++) { const t = i / 100; c += 0.01 * (1 + 6 * sstep(JT.TL0, JT.TL0 + 0.6, t) * (1 - sstep(JT.TL1 - 0.4, JT.TL1, t))); a.push(c); } return a; })();
+const clockAt = t => { const i = clamp(t * 100, 0, CLOCK.length - 2), i0 = Math.floor(i); return lerp(CLOCK[i0], CLOCK[i0 + 1], i - i0); };
+// 与门演示：入1、入2 三次举旗（1 = 黑旗），出 隔一会儿举 入1 AND 入2
+const DEMO = [[1, 1], [0, 1], [1, 0]];
+function demoState(t) {
+  const r = [0, 0, 0], b = [1, 1, 1];
+  JT.RAISE.forEach((T, k) => {
+    const up = (T0) => sstep(T0, T0 + 0.14, t) * (1 - sstep(T0 + JT.HOLD + 0.2, T0 + JT.HOLD + 0.42, t));
+    const a = up(T), o = up(T + JT.OUT_DELAY);
+    if (t >= T - 0.1) { b[0] = DEMO[k][0]; b[1] = DEMO[k][1]; }
+    if (t >= T + JT.OUT_DELAY - 0.1) b[2] = DEMO[k][0] & DEMO[k][1];
+    r[0] = Math.max(r[0], a); r[1] = Math.max(r[1], a); r[2] = Math.max(r[2], o);
+  });
+  return { r, b };
+}
+
+// ---------- WebGL ----------
+const gl = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, alpha: false, powerPreference: 'high-performance' });
+gl.setPixelRatio(1); gl.setSize(W, H, false); gl.setClearColor(0x050202, 1);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, W / H, 0.05, 3e6);
+const pxOf = fov => (H / 2) / Math.tan(fov / 2 * Math.PI / 180);
+const U = {
+  uT: { value: 0 }, uPx: { value: pxOf(50) }, uGain: { value: 1 }, uLight: { value: 0.3 }, uSunAmt: { value: 0 }, uDetail: { value: 0 }, uNear: { value: 0 },
+  uClock: { value: 0 }, uCheer: { value: 0 }, uProg: { value: 0 }, uAtm: { value: 1 }, uTorch: { value: 1 }, uStar: { value: 1 }, uFire: { value: 0 },
+  uG: { value: new THREE.Vector3(...G) }, uDirLift: { value: new THREE.Vector3(...DIRLIFT) }, uSunDir: { value: new THREE.Vector3(0, 0, -1) },
+  uDR: { value: new THREE.Vector3() }, uDB: { value: new THREE.Vector3(1, 1, 1) },
+};
+const ptFrag = `varying vec3 vCol; void main() { vec2 c = gl_PointCoord - 0.5; float r2 = dot(c, c) * 4.0; if (r2 > 1.0) discard; gl_FragColor = vec4(vCol * exp(-r2 * 2.6), 1.0); }`;
+const ptMat = vs => new THREE.ShaderMaterial({ uniforms: U, vertexShader: vs, fragmentShader: ptFrag, transparent: true, depthWrite: false, depthTest: true, blending: THREE.AdditiveBlending });
+const addPts = (attrs, vs, order) => { const g = new THREE.BufferGeometry(); for (const [k, a, n] of attrs) g.setAttribute(k, new THREE.Float32BufferAttribute(a, n)); const p = new THREE.Points(g, ptMat(vs)); p.frustumCulled = false; p.renderOrder = order; scene.add(p); return p; };
+const f1 = x => x.toFixed(4);
+const COMMON = `
+uniform float uT, uPx, uGain, uLight, uSunAmt, uDetail, uNear, uClock, uCheer, uProg, uAtm, uTorch, uStar;
+uniform vec3 uG, uDirLift, uSunDir, uDR, uDB;
+varying vec3 vCol;
+float h1(float n) { return fract(sin(n * 12.9898 + 4.1414) * 43758.5453); }
+float sst(float a, float b, float x) { float u = clamp((x - a) / (b - a), 0.0, 1.0); return u * u * (3.0 - 2.0 * u); }
+float liftT(vec2 p, float r) { return ${f1(JT.LIFT0)} + 0.8 * r + length(p - uG.xz) / 6500.0 * 1.2; }
+vec3 liftD(float tl, float r) {
+  float d = max(uT - tl, 0.0); float L = ${f1(JT.LK)} * d * d * d;
+  vec3 lat = vec3(h1(r * 91.7) - 0.5, (h1(r * 37.3) - 0.5) * 0.5, h1(r * 53.1) - 0.5);
+  return uDirLift * L + lat * L * 0.4;
+}
+float hopY(float tl, float r) { return ${f1(JT.HOPMAX)} * sst(${f1(JT.G0 + 0.8)}, ${f1(JT.LIFT0)}, uT) * abs(sin(uT * 2.4 + r * 6.283)) * (1.0 - sst(tl, tl + 0.3, uT)); }
+float runK(vec2 p) { float t0 = ${f1(JT.RUN0)} + length(p - vec2(0.0, -150.0)) / 4300.0 * 1.4; return sst(t0, t0 + 0.5, uT); }
+float flagW(float reg, vec2 p, float ch) {                 // 1 = 举白旗（亮），0 = 黑旗
+  float rate = reg < 0.5 ? 3.0 : reg < 1.5 ? 7.0 : reg < 2.5 ? 1.2 : 2.0;
+  float sp = reg < 0.5 ? -p.x / 260.0 + 0.6 * sin(p.y * 0.01)
+           : reg < 1.5 ? 2.2 * sin(dot(p, vec2(0.0061, 0.0043)) + uClock * 2.3) + 1.3 * sin(dot(p, vec2(-0.0037, 0.0071)) - uClock * 1.7)
+           : reg < 2.5 ? ch * 3.0 : p.x / 500.0;
+  return step(0.55, h1(ch * 17.31 + floor(uClock * rate + sp)));
+}
+float pxSize(float worldSize, float depth, out float e) {   // 太小的点：保持 1.3 像素、按面积压暗（总亮度不变）
+  float s = worldSize * uPx / max(depth, 1e-3); e = 1.0;
+  if (s < 1.3) { e = (s / 1.3) * (s / 1.3); s = 1.3; }
+  return min(s, 18.0);
+}
+float graze(vec3 wp) { return clamp(abs(normalize(wp - cameraPosition).y) * 3.2, 0.004, 1.0); }
+float lfade(float tl) { float d = max(uT - tl, 0.0); float L = ${f1(JT.LK)} * d * d * d; return 1.0 / (1.0 + L / 900.0); }   // 掠射角看地面：点叠得太密，按投影面积压暗
+`;
+
+// 星空（同阶梯计划），白天被天光盖住，真空里又亮起来
+{
+  const P = [], C = [], S = [];
+  const add = (d, col, k, size) => { P.push(...d); C.push(col[0] * k, col[1] * k, col[2] * k); S.push(size); };
+  const GN = v3.n([0.25, 0.9, 0.35]), G1 = v3.n(v3.x(GN, [0, 0, 1])), G2 = v3.x(GN, G1);
+  for (let i = 0; i < 9000; i++) { const w = R(); add(dirRand(), w < 0.6 ? [1, 0.92, 0.82] : w < 0.85 ? [0.8, 0.88, 1] : [1, 0.7, 0.55], 0.35 + 0.85 * Math.pow(R(), 3), 1.5 + R() * 2.0); }
+  for (let i = 0; i < 36000; i++) {
+    const phi = (R() * 2 - 1) * Math.PI, core = Math.exp(-((phi - 2.4) ** 2) / 0.3), beta = gauss() * (0.06 + 0.08 * core);
+    if (R() > 0.25 + 0.75 * core) continue;
+    const d = v3.n(v3.add(v3.add(G1.map(v => v * Math.cos(phi)), G2, Math.sin(phi)), GN, beta)), w = R();
+    add(d, w < 0.55 ? [1, 0.9, 0.78] : [0.85, 0.9, 1], 0.2 + 0.5 * Math.pow(R(), 3), 1.0 + R() * 1.2);
+  }
+  addPts([['position', P, 3], ['aCol', C, 3], ['aSize', S, 1]], COMMON + `
+    attribute vec3 aCol; attribute float aSize;
+    void main() {
+      vec3 d = normalize(position);
+      gl_Position = projectionMatrix * viewMatrix * vec4(cameraPosition + d * 2.0e6, 1.0);
+      gl_PointSize = aSize * uPx / ${pxOf(50).toFixed(1)};
+      vCol = aCol * uStar * uGain * smoothstep(-0.02, 0.06, d.y + (1.0 - uAtm) * 0.6);
+    }`, 0);
+}
+
+// ---------- 主板布局：先是均匀方阵，“成计算机队列”后士兵让出通道，排成电路 ----------
+// 区域：0 内存，1 CPU（中心，五个军团），2 硬盘（最远处，三百万文化程度较高的人），3 显示阵列（金字塔脚下），4 进度条（绿旗）
+function layout(x, z) {
+  let reg = z > 2550 ? 3 : z < -2450 ? 2 : (Math.abs(x) < 1100 && z > -1000 && z < 700) ? 1 : 0;
+  const push = (v, c, w) => { const d = v - c; return Math.abs(d) < w / 2 ? c + (d < 0 ? -1 : 1) * (w / 2 + R() * 1.5) : v; };
+  const per = (v, P, w, off = 0) => push(v, Math.round((v - off) / P) * P + off, w);
+  z = push(z, 0, 70);                                      // 系统总线：贯穿整个阵列
+  if (reg === 0 || reg === 1) { x = push(x, 1600, 56); x = push(x, -1600, 56); }
+  z = push(z, -2450, 50); z = push(z, 2550, 50);
+  if (reg === 1) { x = per(x, 100, 12); z = per(z, 100, 12); x = push(x, 1100, 40); x = push(x, -1100, 40); z = push(z, -1000, 40); z = push(z, 700, 40); }
+  else if (reg === 0) { z = per(z, 160, 18, 80); x = per(x, 520, 22); x = per(x, 40, 5); }
+  else if (reg === 2) { x = per(x, 90, 30); z = per(z, 90, 30); }
+  else if (z > 2700 && z < 2860 && Math.abs(x) < 2400) reg = 4; else x = per(x, 400, 40);
+  return [x, z, reg];
+}
+const STRIP = [0, 30, 142, 26];                            // 小人那一块：与门左右 30 米、往北 142 米、往南 26 米（低空掠过的航线）
+const BOARD_VS = COMMON + `
+  attribute vec2 aP0; attribute vec4 aInfo;              // aInfo：区域、随机数、格子哈希、种类（0 全景点 / 1 近处士兵点）
+  void main() {
+    vec2 p1 = position.xz; float reg = aInfo.x, r = aInfo.y, ch = aInfo.z, kind = aInfo.w;
+    float mT = ${f1(JT.MORPH0)} + length(p1) / 4300.0 * ${f1(JT.MORPH_SPAN)};
+    float k = sst(mT, mT + 0.6, uT);
+    vec2 q = mix(aP0, p1, k);
+    vec3 wp = vec3(q.x, (kind < 0.5 ? 0.9 : 1.6) + 5.0 * sin(3.14159 * k) * (1.0 - kind), q.y);
+    float tl = liftT(p1, r);
+    wp.y += hopY(tl, r);
+    wp += liftD(tl, r);
+    float act = max(0.38 * sst(mT + 0.5, mT + 1.0, uT), runK(p1));
+    float w = flagW(reg, p1, ch), dip = 0.0;
+    if (kind > 0.5) {                                     // 近处：旗子换色时先落下再举起（每秒约三次）
+      float fx = uClock * 3.0 + ch * 7.0, nn = floor(fx), fr = fract(fx);
+      float b1 = step(0.55, h1(ch * 17.31 + nn)), b0 = step(0.55, h1(ch * 17.31 + nn - 1.0)), chg = abs(b1 - b0);
+      dip = chg * sin(3.14159 * clamp(fr / 0.5, 0.0, 1.0)) * runK(p1);
+      w = chg > 0.5 && fr < 0.25 ? b0 : b1;
+      wp.y += 0.95 * runK(p1) * (1.0 - dip) * (1.0 - uCheer);
+    }
+    w = mix(w, step(0.5, h1(ch * 9.1 + floor(uT * 14.0))), uCheer);
+    vec3 armor = reg > 1.5 && reg < 2.5 ? vec3(0.62, 0.68, 0.9) : reg > 0.5 && reg < 1.5 ? vec3(1.0, 0.7, 0.36) : vec3(0.95, 0.56, 0.27);
+    vec3 col = armor * 0.3 + act * w * (1.0 - 0.6 * dip) * vec3(0.85, 0.92, 1.0) * (reg > 0.5 && reg < 1.5 ? 1.15 : 0.85) * (1.0 - 0.35 * uSunAmt);
+    if (reg > 3.5) col = mix(col, vec3(0.2, 0.75, 0.35) * 0.55, step(p1.x, -2400.0 + 4800.0 * uProg) * act);
+    col *= 0.5 + 0.55 * uLight;
+    col += armor * uSunAmt * 0.12;
+    col *= (1.0 + 1.6 * sin(3.14159 * k)) * (1.0 + 0.5 * (1.0 - k));
+    float cr = (uT - ${f1(JT.CHEER0)}) * 2400.0, ring = exp(-pow((length(p1 - vec2(0.0, 2900.0)) - cr) / 450.0, 2.0));
+    col += vec3(1.0, 0.9, 0.7) * ring * uCheer * 0.6;
+    vec2 d = abs(p1 - uG.xz); float inMid = step(max(d.x, d.y), 260.0), inPatch = step(d.x, ${STRIP[1]}.0) * step(${-STRIP[2]}.0, p1.y - uG.z) * step(p1.y - uG.z, ${STRIP[3]}.0);
+    float vis = kind < 0.5 ? 1.0 - uDetail * inMid : uDetail * (1.0 - inPatch * uNear);
+    vec4 mv = viewMatrix * vec4(wp, 1.0);
+    gl_Position = projectionMatrix * mv;
+    float e; gl_PointSize = pxSize(kind < 0.5 ? 7.0 : 1.1, -mv.z, e);
+    if (kind > 0.5) col *= mix(2.6, 1.0, sst(2.0, 8.0, 1.1 * uPx / max(-mv.z, 1e-3))) * pow(graze(wp), 0.8);   // 低空平视时远处叠成白带：再压暗   // 小点画出来偏暗，补回来，和全景点衔接
+    float ice = sst(${f1(JT.AIR0)}, ${f1(JT.AIR1)}, uT) * sst(tl + 1.0, tl + 2.5, uT);   // 真空里：体液化成冰晶，泛冷白的光
+    col = mix(col, vec3(0.62, 0.8, 1.0) * (0.55 + 0.45 * sin(uT * 4.0 + r * 40.0)), ice * 0.85);
+    float gz = mix(graze(vec3(q.x, 0.0, q.y)), 1.0, sst(tl, tl + 1.5, uT));
+    vCol = col * vis * e * gz * lfade(tl) * uGain;
+  }`;
+// 地上的电路印痕：士兵飞走以后才显出来
+const IMPRINT_VS = COMMON + `
+  attribute vec2 aP0; attribute vec4 aInfo;
+  void main() {
+    vec2 p1 = position.xz; float r = aInfo.y, kind = aInfo.w;
+    float tl = liftT(p1, r);
+    vec3 wp = vec3(p1.x, 0.1, p1.y);
+    vec2 d = abs(p1 - uG.xz); float inMid = step(max(d.x, d.y), 260.0), inPatch = step(max(d.x, d.y), 24.5);
+    float vis = kind < 0.5 ? 1.0 : 0.0;                     // 印痕只用全景点画（从高处看）
+    vec4 mv = viewMatrix * vec4(wp, 1.0);
+    gl_Position = projectionMatrix * mv;
+    float e; gl_PointSize = pxSize(7.0, -mv.z, e);
+    vec3 col = (aInfo.x > 3.5 ? vec3(0.4, 0.9, 0.5) : vec3(1.0, 0.72, 0.36)) * 0.36 * sst(tl + 0.3, tl + 2.0, uT);
+    vCol = col * vis * e * graze(wp) * uGain;
+  }`;
+{
+  const N = 640, step = 6000 / N, P = [], P0 = [], I = [];
+  for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+    const x = -3000 + (i + 0.5) * step + (R() - 0.5) * 5, z = -3000 + (j + 0.5) * step + (R() - 0.5) * 5, [x1, z1, reg] = layout(x, z);
+    P.push(x1, 0, z1); P0.push(x, z); I.push(reg, R(), R(), 0);
+  }
+  // 近处士兵点：金字塔下的一块（以与门为中心 ±260 米），每 1.5 米一人，只在镜头贴近时显示
+  const M = 1.5;
+  for (let x = G[0] - 260; x < G[0] + 260; x += M) for (let z = G[2] - 260; z < G[2] + 260; z += M) {
+    const xx = x + (R() - 0.5) * 0.5, zz = z + (R() - 0.5) * 0.5;
+    const [x1, z1, reg] = layout(xx, zz); P.push(x1, 0, z1); P0.push(x1, z1); I.push(reg, R(), R(), 1);
+  }
+  const attrs = [['position', P, 3], ['aP0', P0, 2], ['aInfo', I, 4]];
+  addPts(attrs, IMPRINT_VS, 2);
+  addPts(attrs, BOARD_VS, 4);
+}
+
+// ---------- 总线上的轻骑兵 ----------
+{
+  const P = [], A = [];
+  for (let i = 0; i < 5000; i++) {
+    const w = R();
+    if (w < 0.6) { const lane = R() < 0.5 ? -14 : 14; P.push(0, 0, lane + (R() - 0.5) * 18); A.push(0, R() * 6000, (lane < 0 ? 1 : -1) * (200 + 120 * R()), R()); }
+    else { const xc = (R() < 0.5 ? -1600 : 1600) + (R() - 0.5) * 30; P.push(xc, 0, 0); A.push(1, R() * 5000, (R() < 0.5 ? 1 : -1) * (180 + 100 * R()), R()); }
+  }
+  addPts([['position', P, 3], ['aLane', A, 4]], COMMON + `
+    attribute vec4 aLane;
+    void main() {
+      float run = sst(${f1(JT.RUN0)}, ${f1(JT.RUN0 + 0.8)}, uT);
+      float s = aLane.y + aLane.z * max(uClock - ${f1(JT.RUN0)}, 0.0) * run;
+      vec3 wp = position;
+      if (aLane.x < 0.5) wp.x = -3000.0 + mod(s, 6000.0); else wp.z = -2450.0 + mod(s, 5000.0);
+      float tl = liftT(wp.xz, aLane.w); wp.y = 1.5 + hopY(tl, aLane.w); wp += liftD(tl, aLane.w);
+      vec4 mv = viewMatrix * vec4(wp, 1.0); gl_Position = projectionMatrix * mv;
+      float e; gl_PointSize = pxSize(6.0, -mv.z, e);
+      float vis = sst(${f1(JT.MORPH0 + 1.4)}, ${f1(JT.MORPH0 + 2.2)}, uT);
+      vCol = vec3(1.0, 0.86, 0.62) * (0.35 + 0.9 * run) * vis * e * uGain * (0.6 + 0.6 * uLight) * mix(graze(wp), 1.0, sst(tl, tl + 1.5, uT));
+    }`, 5);
+}
+
+// ---------- 电路里流动的信号：沿通道跑的光点（旗语一级级传下去）----------
+{
+  const P = [], A = [];
+  const lanes = [];
+  for (let k = -10; k <= 10; k++) { if (Math.abs(k * 100) < 1100) lanes.push([1, k * 100, -1000, 700]); }
+  for (let k = -9; k <= 6; k++) lanes.push([0, k * 100, -1100, 1100]);
+  for (let k = -15; k <= 15; k++) { const z = 80 + 160 * k; if (z > -2450 && z < 2550 && Math.abs(z) > 40) { if (z < -1000 || z > 700) lanes.push([0, z, -3000, 3000]); else { lanes.push([0, z, -3000, -1100]); lanes.push([0, z, 1100, 3000]); } } }
+  for (const xc of [-1600, 1600]) lanes.push([1, xc, -2450, 2550]);
+  for (let i = 0; i < 9000; i++) {
+    const L = lanes[Math.floor(R() * lanes.length)], len = L[3] - L[2], s0 = R() * len, sp = (R() < 0.5 ? -1 : 1) * (260 + 260 * R()), r = R();
+    for (let j = 0; j < 5; j++) { P.push(0, 0, 0); A.push(L[0], L[1], L[2], len, s0 - Math.sign(sp) * j * 9, sp, r, j); }
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+  const A1 = [], A2 = []; for (let i = 0; i < A.length; i += 8) { A1.push(A[i], A[i + 1], A[i + 2], A[i + 3]); A2.push(A[i + 4], A[i + 5], A[i + 6], A[i + 7]); }
+  addPts([['position', P, 3], ['aL', A1, 4], ['aM', A2, 4]], COMMON + `
+    attribute vec4 aL; attribute vec4 aM;
+    void main() {
+      float s = aL.z + mod(aM.x + aM.y * max(uClock - ${f1(JT.RUN0)}, 0.0), aL.w);
+      vec3 wp = aL.x < 0.5 ? vec3(s, 2.0, aL.y) : vec3(aL.y, 2.0, s);
+      float rk = runK(wp.xz);
+      float tl = liftT(wp.xz, aM.z); wp += liftD(tl, aM.z);
+      vec4 mv = viewMatrix * vec4(wp, 1.0); gl_Position = projectionMatrix * mv;
+      float e; gl_PointSize = pxSize(9.0, -mv.z, e);
+      float blink = 0.55 + 0.45 * sin(uT * 5.0 + aM.z * 30.0);
+      vCol = vec3(0.7, 0.88, 1.0) * (1.0 - aM.w * 0.18) * rk * blink * e * uGain * 1.1 * lfade(tl) * (1.0 - 0.5 * uSunAmt) * mix(graze(wp), 1.0, sst(tl, tl + 1.5, uT));
+    }`, 5);
+}
+
+// ---------- 火炬：彻夜照着主板，计算完成的黎明熄灭 ----------
+{
+  const P = [], A = [];
+  for (let i = 0; i < 2400; i++) {
+    const s = R() * 24000, side = Math.floor(s / 6000), u = s % 6000 - 3000;
+    const p = side === 0 ? [u, -3030] : side === 1 ? [u, 3030] : side === 2 ? [-3030, u] : [3030, u];
+    P.push(p[0], 4, p[1]); A.push(R());
+  }
+  for (let i = 0; i < 1200; i++) { P.push(-3000 + R() * 6000, 4, (R() < 0.5 ? -38 : 38)); A.push(R()); }
+  addPts([['position', P, 3], ['aR', A, 1]], COMMON + `
+    attribute float aR;
+    void main() {
+      vec3 wp = position; float tl = liftT(wp.xz, aR); wp += liftD(tl, aR);
+      vec4 mv = viewMatrix * vec4(wp, 1.0); gl_Position = projectionMatrix * mv;
+      float e; gl_PointSize = pxSize(14.0, -mv.z, e);
+      float fl = 0.7 + 0.3 * sin(uT * 23.0 + aR * 40.0) * sin(uT * 7.0 + aR * 13.0);
+      vCol = vec3(1.0, 0.55, 0.2) * fl * uTorch * e * uGain * 0.9 * sqrt(mix(graze(wp), 1.0, sst(tl, tl + 1.5, uT)));
+    }`, 5);
+}
+
+// ---------- 与门那一块的士兵：每个都是一个小人，举一面旗（白 = 0，黑 = 1）----------
+// 门：入1、入2 在前排（+z 一侧），出 在后面看着他们。全体面朝南（+z，金字塔方向）
+const GATE_OFF = [[-0.75, 0.45], [0.75, 0.45], [0, -0.75]];
+const CELL = 2.6, NC = 9;
+const CAM_F = [G[0] + 1.6, 8.5, G[2] + 15.5];                // 三日连珠时的低机位
+function figure(dense) {                                     // 小人模板：[局部坐标, 法线, 部件]；部件 0 身体 1 旗杆 2 旗面 3 旗边
+  const o = [], k = dense ? 6 : 1;
+  const put = (p, n, part) => o.push([p, n, part]);
+  for (const sx of [-0.11, 0.11]) for (let i = 0; i < 16 * k; i++) { const a = R() * Math.PI * 2, y = R() * 0.86; put([sx + 0.075 * Math.cos(a), y, 0.075 * Math.sin(a)], [Math.cos(a), 0, Math.sin(a)], 0); }
+  for (let i = 0; i < 70 * k; i++) { const d = dirRand(), r = [0.22, 0.3, 0.14]; put([d[0] * r[0], 1.17 + d[1] * r[1], d[2] * r[2]], v3.n([d[0] / r[0], d[1] / r[1], d[2] / r[2]]), 0); }
+  for (let i = 0; i < 24 * k; i++) { const d = dirRand(); put([d[0] * 0.105, 1.6 + d[1] * 0.115, d[2] * 0.105], d, 0); }
+  for (let i = 0; i < 8 * k; i++) { const u = R(); put([lerp(-0.25, -0.3, u), lerp(1.42, 0.92, u), 0.02], [-1, 0, 0.2], 0); put([lerp(0.25, 0.3, u), lerp(1.42, 1.05, u), lerp(0, 0.12, u)], [1, 0, 0.2], 0); }
+  for (let i = 0; i < 12 * k; i++) put([0, -0.35 + R() * 2.05, 0], [0, 0, 1], 1);
+  const fx = 6 * k + 2, fy = 4 * k + 2;
+  for (let i = 0; i <= fx; i++) for (let j = 0; j <= fy; j++) {
+    const edge = i === 0 || j === 0 || i === fx || j === fy;
+    put([0.02 + 0.6 * i / fx, 1.25 + 0.44 * j / fy, 0], [0, 0, 1], edge ? 3 : 2);
+  }
+  return o;
+}
+const FIG_D = figure(true), FIG_S = figure(false);
+const SOLDIERS = [];
+{
+  const P = [], Nn = [], S = [], A = [];
+  for (let i = -11; i <= 11; i++) for (let j = -54; j <= 9; j++) {
+    const cx = G[0] + i * CELL, cz = G[2] + j * CELL, gh = R(), demo = i === 0 && j === 0, near = Math.abs(i) <= 1 && Math.abs(j) <= 1;
+    if (Math.abs(cz - Math.round(cz / 100) * 100) < 7.5) continue;                       // CPU 里的电路通道：让出来
+    GATE_OFF.forEach(([ox, oz], slot) => {
+      const sx = cx + ox + (demo ? 0 : (R() - 0.5) * 0.25), sz = cz + oz + (demo ? 0 : (R() - 0.5) * 0.25);
+      if (Math.hypot(sx - CAM_F[0], sz - CAM_F[2]) < 1.8) return;   // 低机位站的地方让开
+      const rnd = R(), role = demo ? slot + 1 : 0;
+      if (demo) SOLDIERS.push([sx, sz]);
+      for (const [p, n, part] of (near ? FIG_D : FIG_S)) { P.push(...p); Nn.push(...n); S.push(sx, sz, rnd, role); A.push(part, gh, slot); }
+    });
+  }
+  addPts([['position', P, 3], ['aN', Nn, 3], ['aSol', S, 4], ['aPart', A, 3]], COMMON + `
+    attribute vec3 aN; attribute vec4 aSol; attribute vec3 aPart;
+    float bitN(float gh, float slot, float n) { return 1.0 - step(0.55, h1(gh * 17.31 + slot * 5.1 + n)); }
+    void main() {
+      float part = aPart.x, gh = aPart.y, slot = aPart.z, role = aSol.w, r = aSol.z;
+      vec2 base = aSol.xy;
+      float raise, black;
+      if (role > 0.5 && uT < ${f1(JT.PULL0 + 0.2)}) {
+        raise = role < 1.5 ? uDR.x : role < 2.5 ? uDR.y : uDR.z;
+        black = role < 1.5 ? uDB.x : role < 2.5 ? uDB.y : uDB.z;
+      } else {
+        float rk = runK(base);
+        float fx = (slot < 1.5 ? uClock : uClock - 0.12) * 3.0 + gh * 7.0, nn = floor(fx), fr = fract(fx);   // 输入一变，旗子先落下、换一面再举起
+        float b1 = slot < 1.5 ? bitN(gh, slot, nn) : bitN(gh, 0.0, nn) * bitN(gh, 1.0, nn);
+        float b0 = slot < 1.5 ? bitN(gh, slot, nn - 1.0) : bitN(gh, 0.0, nn - 1.0) * bitN(gh, 1.0, nn - 1.0);
+        float chg = abs(b1 - b0), dip = chg * sin(3.14159 * clamp(fr / 0.5, 0.0, 1.0));
+        black = chg > 0.5 && fr < 0.25 ? b0 : b1;
+        raise = rk * (0.92 - 0.5 * dip) * (0.94 + 0.06 * sin(uT * 3.0 + r * 9.0));
+        if (uCheer > 0.0) { black = mix(black, step(0.5, h1(r * 7.7 + floor(uT * 9.0))), uCheer); raise = max(raise, uCheer * (0.6 + 0.4 * sin(uT * 17.0 + r * 30.0))); }
+      }
+      vec3 lp = position, n = aN;
+      if (part > 0.5) {
+        float a = mix(2.3, 0.0, raise);
+        vec3 f = lp; if (part > 1.5) f.z += sin(f.x * 9.0 - uT * 8.0 + r * 6.0) * 0.035 * f.x / 0.62 * (0.3 + raise);
+        lp = vec3(f.x, f.y * cos(a) - f.z * sin(a), f.y * sin(a) + f.z * cos(a)) + vec3(0.3, 1.05, 0.12);
+        n = vec3(0.0, -sin(a), cos(a));
+      }
+      float tl = liftT(base, r), tb = max(uT - tl, 0.0) * (0.5 + r);
+      float c1 = cos(tb * 0.8), s1 = sin(tb * 0.8), c2 = cos(tb * 0.5), s2 = sin(tb * 0.5);
+      lp -= vec3(0.0, 0.9, 0.0); n = n;
+      lp = vec3(lp.x, lp.y * c1 - lp.z * s1, lp.y * s1 + lp.z * c1); n = vec3(n.x, n.y * c1 - n.z * s1, n.y * s1 + n.z * c1);
+      lp = vec3(lp.x * c2 - lp.y * s2, lp.x * s2 + lp.y * c2, lp.z); n = vec3(n.x * c2 - n.y * s2, n.x * s2 + n.y * c2, n.z);
+      lp += vec3(0.0, 0.9, 0.0);
+      vec3 wp = vec3(base.x, 0.0, base.y) + lp;
+      wp.y += hopY(tl, r); wp += liftD(tl, r);
+      float ice = sst(${f1(JT.AIR0 + 0.3)}, ${f1(JT.AIR1)}, uT);
+      vec3 jit = vec3(h1(position.x * 71.3 + position.y * 13.1 + r) - 0.5, h1(position.z * 37.7 + position.y * 5.3 + r) - 0.5, h1(position.x * 11.9 + position.z * 91.1 + r) - 0.5);
+      wp += jit * 1.6 * ice;
+      vec3 V = normalize(cameraPosition - wp);
+      vec3 Ld = normalize(mix(vec3(0.25, 0.55, 0.8), uSunDir + vec3(0.0, 0.25, 0.0), uSunAmt));
+      float lam = max(dot(n, Ld), 0.0);
+      vec3 col;
+      if (part < 0.5) {
+        vec3 armor = lp.y > 1.5 ? vec3(0.85, 0.6, 0.4) : lp.y < 0.86 ? vec3(0.55, 0.36, 0.2) : vec3(1.0, 0.64, 0.3);
+        col = armor * (0.22 + 0.9 * lam) * (0.5 + 0.6 * uLight) * smoothstep(-0.15, 0.3, dot(n, V));
+      } else if (part < 1.5) col = vec3(0.5, 0.33, 0.18) * 0.7 * (0.3 + 0.7 * raise);
+      else {
+        float lit = (0.55 + 0.45 * abs(dot(n, Ld))) * sst(0.3, 0.75, raise);
+        col = black > 0.5 ? (part < 2.5 ? vec3(0.02, 0.012, 0.01) : vec3(1.0, 0.6, 0.3) * 0.55) * lit : vec3(1.0, 0.98, 0.94) * 1.15 * lit;
+      }
+      col *= 0.8 + 0.3 * uLight + 0.3 * uSunAmt;
+      col = mix(col, vec3(0.65, 0.82, 1.0) * 0.8, ice * 0.9);
+      float solo = 1.0 - sst(${f1(JT.PULL0)}, ${f1(JT.PULL0 + 0.6)}, uT);
+      col *= role > 0.5 ? 1.0 + 0.7 * solo : 1.0 - 0.6 * solo * (part > 1.5 ? 1.0 : 0.5);
+      vec4 mv = viewMatrix * vec4(wp, 1.0); gl_Position = projectionMatrix * mv;
+      float e; gl_PointSize = pxSize(part > 1.5 ? 0.05 : (role > 0.5 || abs(aSol.x - uG.x) < 4.0 && abs(aSol.y - uG.z) < 4.0 ? 0.032 : 0.055), -mv.z, e);
+      vCol = col * uNear * e * uGain;
+    }`, 6);
+}
+const ship = new THREE.Object3D(); ship.position.set(G[0], 1.2, G[2]);   // 自由视角的“G：转向与门”
+
+// ---------- 金字塔：石块砌成的阶梯形（样子照第 08 期），塔顶四角四尊青铜大鼎 ----------
+const PYR = [0, 0, 3420], PYR_H = 260;
+const TIERS = (() => { const hs = [250, 196, 146, 100, 58, 22], ht = [60, 52, 46, 40, 34, 28]; let y = 0; return hs.map((h, i) => { const r = [h, y, y + ht[i]]; y += ht[i]; return r; }); })();   // [半边长, 底, 顶]
+const PYR_TOP = TIERS[5][0];
+const DING = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => [PYR[0] + a * (PYR_TOP - 2), PYR_H, PYR[2] + b * (PYR_TOP - 2)]);
+const STONE_FS = `
+uniform float uLight, uSunAmt, uTorch, uGain, uFire, uT;
+uniform vec3 uSunDir;
+varying vec3 vW, vN; varying float vTop, vHalf;
+float hh(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+void main() {
+  vec3 n = normalize(vN);
+  float top = step(0.5, n.y);
+  vec2 g = top > 0.5 ? vW.xz - vec2(${PYR[0]}.0, ${PYR[2]}.0) : vec2(abs(n.x) > 0.5 ? vW.z : vW.x, vW.y);
+  vec2 bs = top > 0.5 ? vec2(1.9, 1.9) : vec2(5.4, 2.7);
+  float row = floor(g.y / bs.y); g.x += 0.5 * bs.x * mod(row, 2.0);
+  vec2 cell = floor(g / bs), f = fract(g / bs) * bs;
+  float edge = min(min(f.x, bs.x - f.x), min(f.y, bs.y - f.y));
+  float fw = length(fwidth(g));
+  float mort = (1.0 - smoothstep(0.08, 0.08 + fw * 1.2, edge)) * (1.0 - smoothstep(0.2, 0.9, fw / bs.y));
+  float bev = mix(1.0, smoothstep(0.0, 0.45, edge), 1.0 - smoothstep(0.1, 0.5, fw / bs.y));
+  float var = hh(cell + n.xz * 7.3 + vTop);
+  float hgt = clamp(vW.y / 260.0, 0.0, 1.0);
+  vec3 base = mix(vec3(0.11, 0.072, 0.047), vec3(0.36, 0.235, 0.145), 0.2 + 0.8 * hgt);   // 第 08 期的石色：#1c120c → #5a3a24
+  base *= 0.72 + 0.5 * var;
+  float face = top > 0.5 ? 1.0 : n.z > 0.5 ? 0.5 : n.z < -0.5 ? 0.62 : n.x > 0.5 ? 0.74 : 0.42;
+  float lip = top > 0.5 ? smoothstep(vHalf - 1.5, vHalf, max(abs(vW.x - ${PYR[0]}.0), abs(vW.z - ${PYR[2]}.0))) : smoothstep(vTop - 1.6, vTop, vW.y);
+  float amb = (0.34 + 0.42 * uLight) * face * (1.0 + 0.6 * lip);
+  float sun = max(dot(n, uSunDir), 0.0) * uSunAmt * 1.1;
+  vec3 fire = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    vec2 c = vec2(i == 0 || i == 3 ? -1.0 : 1.0, i < 2 ? -1.0 : 1.0) * ${(PYR_TOP - 2).toFixed(1)} + vec2(${PYR[0]}.0, ${PYR[2]}.0);
+    vec3 dv = vec3(c.x, ${PYR_H + 2}.0, c.y) - vW; float dd = length(dv);
+    fire += vec3(1.0, 0.52, 0.22) * (0.25 + 0.75 * max(dot(n, dv / dd), 0.0)) * (0.5 / (1.0 + dd * dd / 40.0) + 0.3 * exp(-dd / 55.0));
+  }
+  fire *= uFire * (0.85 + 0.15 * sin(uT * 23.0) * sin(uT * 7.0));
+  float torch = uTorch * exp(-vW.y / 30.0) * max(-n.z, 0.0) * 0.9;            // 北面塔脚：被主板边的火炬照着
+  vec3 col = base * ((amb + sun) * vec3(1.0, 0.94, 0.88) + fire + torch * vec3(1.0, 0.6, 0.3));
+  col *= mix(1.0, 0.3, mort) * mix(0.8, 1.0, bev);
+  float d = length(vW - cameraPosition);
+  col = mix(col, vec3(0.06, 0.045, 0.04) * (0.35 + 0.9 * uLight), 1.0 - exp(-d / 9000.0));
+  gl_FragColor = vec4(col * uGain, 1.0);
+}`;
+const STONE_VS = `attribute float aTop, aHalf; varying vec3 vW, vN; varying float vTop, vHalf;
+void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; vN = normal; vTop = aTop; vHalf = aHalf; gl_Position = projectionMatrix * viewMatrix * w; }`;
+const pyrMeshes = [];
+{
+  const P = [], N = [], T = [], Hh = [];
+  const quad = (a, b, c, d, n, top, half) => { for (const v of [a, b, c, a, c, d]) { P.push(...v); N.push(...n); T.push(top); Hh.push(half); } };
+  const box = (cx, cz, h, y0, y1, hz = h) => {
+    const x0 = cx - h, x1 = cx + h, z0 = cz - hz, z1 = cz + hz;
+    quad([x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [0, 1, 0], y1, h);
+    quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1], y1, h);
+    quad([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0, 0, -1], y1, h);
+    quad([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [1, 0, 0], y1, h);
+    quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1, 0, 0], y1, h);
+  };
+  for (const [h, y0, y1] of TIERS) box(PYR[0], PYR[2], h, y0, y1);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(N, 3));
+  g.setAttribute('aTop', new THREE.Float32BufferAttribute(T, 1)); g.setAttribute('aHalf', new THREE.Float32BufferAttribute(Hh, 1));
+  const m = new THREE.Mesh(g, new THREE.ShaderMaterial({ uniforms: U, vertexShader: STONE_VS, fragmentShader: STONE_FS }));
+  m.frustumCulled = false; m.renderOrder = -1; scene.add(m); pyrMeshes.push(m);
+  // 青铜大鼎：暗色的鼎身，口上是火（火光在 2D 层画）
+  const D = new THREE.BufferGeometry(), DP = [], DN = [];
+  for (const [x, , z] of DING) {
+    const q = (a, b, c, d, n) => { for (const v of [a, b, c, a, c, d]) { DP.push(...v); DN.push(...n); } };
+    const w = 0.8, y0 = PYR_H, y1 = PYR_H + 1.5;
+    q([x - w, y1, z - w], [x - w, y1, z + w], [x + w, y1, z + w], [x + w, y1, z - w], [0, 1, 0]);
+    q([x - w, y0, z + w], [x + w, y0, z + w], [x + w, y1, z + w], [x - w, y1, z + w], [0, 0, 1]);
+    q([x + w, y0, z - w], [x - w, y0, z - w], [x - w, y1, z - w], [x + w, y1, z - w], [0, 0, -1]);
+    q([x + w, y0, z + w], [x + w, y0, z - w], [x + w, y1, z - w], [x + w, y1, z + w], [1, 0, 0]);
+    q([x - w, y0, z - w], [x - w, y0, z + w], [x - w, y1, z + w], [x - w, y1, z - w], [-1, 0, 0]);
+  }
+  D.setAttribute('position', new THREE.Float32BufferAttribute(DP, 3)); D.setAttribute('normal', new THREE.Float32BufferAttribute(DN, 3));
+  const dm = new THREE.Mesh(D, new THREE.ShaderMaterial({ uniforms: U, vertexShader: `varying vec3 vN; void main() { vN = normal; gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `uniform float uFire, uLight, uGain; varying vec3 vN; void main() { vec3 c = vec3(0.09, 0.065, 0.04) * (0.25 + 0.4 * uLight + 0.6 * uFire * (0.4 + 0.6 * max(vN.y, 0.0))); gl_FragColor = vec4(c * uGain, 1.0); }` }));
+  dm.frustumCulled = false; dm.renderOrder = -1; scene.add(dm); pyrMeshes.push(dm);
+}
+// 三日连珠时金字塔散成石块飞走：换成同样形状的点（这时镜头离得很远）
+{
+  const P = [];
+  for (let i = 0; i < 40000; i++) {
+    const k = Math.floor(R() * 6), [h, y0, y1] = TIERS[k], side = Math.floor(R() * 5), u = (R() * 2 - 1) * h;
+    let x, y, z;
+    if (side === 4) { x = (R() * 2 - 1) * h; z = (R() * 2 - 1) * h; y = y1; } else { y = lerp(y0, y1, R()); [x, z] = side === 0 ? [u, h] : side === 1 ? [u, -h] : side === 2 ? [h, u] : [-h, u]; }
+    P.push(PYR[0] + x, y, PYR[2] + z);
+  }
+  addPts([['position', P, 3]], COMMON + `
+    void main() {
+      vec3 wp = position; float r = h1(position.x * 0.13 + position.z * 0.71 + position.y);
+      float tl = ${f1(JT.PYR_TL)} + 0.8 * r; wp += liftD(tl, r);
+      vec4 mv = viewMatrix * vec4(wp, 1.0); gl_Position = projectionMatrix * mv;
+      float e; gl_PointSize = pxSize(5.0, -mv.z, e);
+      vCol = vec3(0.55, 0.4, 0.28) * (0.4 + 0.8 * uLight) * e * uGain * 0.3 * step(${f1(JT.PYR_TL)}, uT) * lfade(tl);
+    }`, 3);
+}
+// 光线和塔身求交：秦始皇、鼎火被塔身挡住时不画
+function pyrBlocks(a, b) {
+  const d = v3.sub(b, a);
+  for (const [h, y0, y1] of TIERS) {
+    let t0 = 0, t1 = 0.995, ok = true;
+    for (const [i, lo, hi] of [[0, PYR[0] - h, PYR[0] + h], [1, y0, y1 - 0.05], [2, PYR[2] - h, PYR[2] + h]]) {
+      if (Math.abs(d[i]) < 1e-9) { if (a[i] < lo || a[i] > hi) { ok = false; break; } continue; }
+      let u0 = (lo - a[i]) / d[i], u1 = (hi - a[i]) / d[i]; if (u0 > u1) [u0, u1] = [u1, u0];
+      t0 = Math.max(t0, u0); t1 = Math.min(t1, u1); if (t0 > t1) { ok = false; break; }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+// ---------- 主板四周的平原、通往各地的补给道路、远处的海 ----------
+{
+  const P = [], A = [];
+  for (let i = 0; i < 70000; i++) {
+    const r = 3200 * Math.exp(R() * Math.log(45000 / 3200)), a = R() * Math.PI * 2;
+    P.push(r * Math.cos(a), 0.5, r * Math.sin(a)); A.push(R(), 0);
+  }
+  for (let k = 0; k < 34; k++) {                            // 几十条白线，从主板边缘辐射向天边
+    const a = k / 34 * Math.PI * 2 + 0.08 * Math.sin(k * 3.7);
+    if (Math.abs(Math.sin(a)) > 0.2 && Math.cos(a) > 0.85) continue;
+    for (let d = 3300; d < 42000; d *= 1.004) { const w = (R() - 0.5) * 6; P.push(d * Math.cos(a) + w * Math.sin(a), 0.5, d * Math.sin(a) - w * Math.cos(a)); A.push(R(), 1); }
+  }
+  addPts([['position', P, 3], ['aR', A, 2]], COMMON + `
+    attribute vec2 aR;
+    void main() {
+      vec3 wp = position; float r = aR.x;
+      float fd = 1.0; if (aR.y < 0.5) { float tl = liftT(wp.xz, r) + 0.6 + 2.0 * r; wp += liftD(tl, r) * 1.2; fd = lfade(tl); }
+      vec4 mv = viewMatrix * vec4(wp, 1.0); gl_Position = projectionMatrix * mv;
+      float e; gl_PointSize = pxSize(aR.y < 0.5 ? 22.0 : 12.0, -mv.z, e);
+      vec3 col = aR.y < 0.5 ? vec3(0.55, 0.42, 0.32) * (0.25 + 0.5 * r) : vec3(0.95, 0.88, 0.75) * 0.5;
+      vCol = col * fd * (0.18 + 0.82 * uLight) * e * uGain * (aR.y < 0.5 ? mix(graze(position), 1.0, sst(liftT(position.xz, r) + 0.6 + 2.0 * r, liftT(position.xz, r) + 2.0 + 2.0 * r, uT)) * 0.6 : graze(position));
+    }`, 1);
+}
+{                                                          // 被吸向太空的海洋：远处连绵的透明山脉，缓缓上升
+  const P = [], A = [];
+  for (let i = 0; i < 40000; i++) {
+    const a = (R() * 2 - 1) * 70 * deg + Math.PI, d = 13000 + R() * 12000;
+    P.push(d * Math.sin(a + AZ), 0, d * Math.cos(a + AZ)); A.push(a, R());
+  }
+  addPts([['position', P, 3], ['aR', A, 2]], COMMON + `
+    attribute vec2 aR;
+    void main() {
+      float a = aR.x, r = aR.y, d = length(position.xz);
+      float ridge = (0.55 + 0.45 * sin(a * 9.0 + d * 0.0005)) * (0.6 + 0.4 * sin(a * 23.0 + 1.3 + d * 0.0011));
+      float rise = sst(29.0, 35.0, uT), hgt = ridge * (600.0 + 2600.0 * rise) * rise;
+      vec3 wp = vec3(position.x, hgt * pow(r, 0.6) + 2500.0 * pow(max(uT - 31.0, 0.0), 2.0) * 0.05 * r, position.z);
+      vec4 mv = viewMatrix * vec4(wp, 1.0); gl_Position = projectionMatrix * mv;
+      float e; gl_PointSize = pxSize(40.0, -mv.z, e);
+      float glint = 0.6 + 0.4 * sin(uT * 3.0 + r * 50.0);
+      vCol = vec3(0.55, 0.85, 1.0) * 0.5 * glint * sst(29.0, 30.5, uT) * (0.4 + 0.6 * r) * e * uGain;
+    }`, 2);
+}
+// 太空里的旋涡：被吸走的一切反射着阳光，流向太阳
+const VQ = v3.mul(sunDir(42), 90000);
+{
+  const P = [], A = [];
+  for (let i = 0; i < 70000; i++) { const arm = Math.floor(R() * 4), r = 2500 + 26000 * Math.pow(R(), 0.7); A.push(r, arm * 1.5708 + Math.log(r / 2500) * 1.5 + gauss() * (0.18 + 0.25 * R()), R()); P.push(0, 0, 0); }
+  const S = sunDir(42), E1 = v3.n(v3.x(S, [0, 1, 0])), E2 = v3.x(E1, S);
+  addPts([['position', P, 3], ['aV', A, 3]], COMMON + `
+    attribute vec3 aV;
+    void main() {
+      float r = aV.x, th = aV.y + uT * 0.09 * pow(12000.0 / r, 0.7);
+      vec3 e1 = vec3(${E1.map(f1).join(',')}), e2 = vec3(${E2.map(f1).join(',')}), s = vec3(${S.map(f1).join(',')});
+      float rr = r * (1.0 - 0.15 * sst(33.0, 41.0, uT));
+      vec3 wp = vec3(${VQ.map(f1).join(',')}) + (e1 * cos(th) + e2 * sin(th)) * rr + s * (aV.z - 0.5) * 3000.0 * (r / 33000.0);
+      vec4 mv = viewMatrix * vec4(wp, 1.0); gl_Position = projectionMatrix * mv;
+      float e; gl_PointSize = pxSize(140.0, -mv.z, e);
+      vec3 col = mix(vec3(1.0, 0.75, 0.45), vec3(0.75, 0.85, 1.0), aV.z) * (0.3 + 0.7 * aV.z);
+      vCol = col * sst(34.3, 38.3, uT) * e * uGain * 0.75 * (0.5 + 0.5 * 2500.0 / r + 0.4);
+    }`, 1);
+}
+
+// ---------- 镜头 ----------
+const PA0 = JT.CAM_H0, PA1 = JT.CAM_H1, LA = [-150, 0, -1500], LB = JT.CAM_L1;
+const CUL = [G[0], 1.25, G[2] - 0.15], CUD0 = v3.n([0.62, 0.62, 0.62]), CU_D0 = 6.4, CU_D1 = 5.8, CU_ROT = -10 * deg;
+const CUD1 = rotY(CUD0, CU_ROT);
+const PE = JT.PE;
+const camLift = t => 0.8 * JT.LK * Math.max(t - JT.ASC0, 0) ** 3;
+const dSunH = v3.n([Math.sin(AZ), -0.1, -Math.cos(AZ)]);
+// 低空掠过：离地五六米，沿着小人那一块往北飞，看得见每个人的旗子一落一举
+const DLP = v3.n([0.04, -0.4, -1]);
+const lowP = t => { const u = (t - JT.LF0) / (JT.LF1 - JT.LF0); return [G[0] + 4 - 3 * u, 5.4 + 1.2 * u * u, G[2] + 8 - (12 * u + 76 * u * u)]; };
+// 拉起 → 向左爬升转弯 → 绕到金字塔背后 → 落到秦始皇身后：分段三次 Hermite（切线按相邻关键帧差分）
+const ypDir = ([y, p]) => [Math.sin(y * deg) * Math.cos(p * deg), Math.sin(p * deg), -Math.cos(y * deg) * Math.cos(p * deg)];   // 方位角（北 0、东 90）、俯仰角 → 方向
+const KEYS = [                                             // [秒, 位置, [方位角, 俯仰角]]；方位角已展开（一路向左转了一整圈）
+  [JT.LF1 - 0.4, lowP(JT.LF1 - 0.4), [2.3, -21.8]],
+  [JT.LF1, lowP(JT.LF1), [2.3, -21.8]],
+  [12.6, [-300, 120, -760], [-70, -20]],
+  [13.6, [-950, 520, -650], [-187, -9]],
+  [15.0, [-1500, 600, 2300], [-226, -14]],
+  [JT.ORB1, [-620, 460, 4300], [-345.4, -16]],
+  [18.6, [-30, 279, 3535], [-356.6, -10.2]],
+  [JT.EYE0, PE, [-354.3, -5.7]],
+  [JT.EYE0 + 1, PE, [-354.3, -5.7]],
+];
+const V_LP = v3.mul(v3.sub(lowP(JT.LF1), lowP(JT.LF1 - 0.01)), 100);
+function herm(t, idx) {
+  let i = 1; while (i < KEYS.length - 2 && t > KEYS[i + 1][0]) i++;
+  const t0 = KEYS[i][0], t1 = KEYS[i + 1][0], u = clamp((t - t0) / (t1 - t0), 0, 1), dt = t1 - t0;
+  const P = k => KEYS[k][idx];
+  const m0 = i === 1 && idx === 1 ? v3.mul(V_LP, dt) : v3.mul(v3.sub(P(i + 1), P(i - 1)), dt / (KEYS[i + 1][0] - KEYS[i - 1][0]));
+  const m1 = i + 2 < KEYS.length - 1 ? v3.mul(v3.sub(P(i + 2), P(i)), dt / (KEYS[i + 2][0] - KEYS[i][0])) : P(i).map(() => 0);
+  const h00 = 2 * u ** 3 - 3 * u ** 2 + 1, h10 = u ** 3 - 2 * u ** 2 + u, h01 = -2 * u ** 3 + 3 * u ** 2, h11 = u ** 3 - u ** 2;
+  return P(i).map((v, k) => h00 * v + h10 * m0[k] + h01 * P(i + 1)[k] + h11 * m1[k]);
+}
+function camAt(t) {
+  const r = { fov: 50, roll: 0 };
+  if (t < JT.DIVE0) {                                      // 秦始皇身后：举剑；1.3 秒起往后上方拉起，看出他站在一座阶梯金字塔的顶上
+    const k = ease(sstep(1.3, JT.DIVE0, t)), ky = ease(sstep(1.25, 3.1, t));
+    r.p = [lerp(PA0[0], PA1[0], k) + 0.15 * t, lerp(PA0[1], PA1[1], ky), lerp(PA0[2], PA1[2], k)];
+    r.l = v3.add(r.p, v3.n(v3.lerp(v3.n(v3.sub(LA, PA0)), v3.n(v3.sub(LB, PA1)), ease(sstep(1.35, 2.9, t))))); return r;
+  }
+  if (t < JT.DIVE1) {                                      // 一口气俯冲到与门
+    const u = (t - JT.DIVE0) / (JT.DIVE1 - JT.DIVE0), k = ease(u), dA = v3.n(v3.sub(PA1, LB));
+    const L = v3.lerp(LB, CUL, ease(sstep(0, 0.72, u))), dist = elog(v3.len(v3.sub(PA1, LB)), CU_D0, k), dir = v3.n(v3.lerp(dA, CUD0, ease(sstep(0.15, 1, u))));
+    r.p = v3.add(L, dir, dist); r.l = L; r.fov = lerp(50, 44, k); return r;
+  }
+  if (t < JT.PULL0) { const u = (t - JT.DIVE1) / (JT.PULL0 - JT.DIVE1); r.p = v3.add(CUL, v3.n(rotY(CUD0, CU_ROT * u)), lerp(CU_D0, CU_D1, u)); r.l = CUL; r.fov = 44; return r; }
+  if (t < JT.LF0) {                                        // 退后、抬头，转成低空掠过
+    const u = ease((t - JT.PULL0) / (JT.LF0 - JT.PULL0)), w = (t - JT.PULL0) / (JT.LF0 - JT.PULL0), p0 = v3.add(CUL, CUD1, CU_D1);
+    r.p = v3.lerp(p0, lowP(JT.LF0), w * w * (2 - w)); r.l = v3.add(r.p, v3.n(v3.lerp(v3.mul(CUD1, -1), DLP, u))); r.fov = lerp(44, 56, u); return r;
+  }
+  if (t < JT.LF1) { r.p = lowP(t); r.l = v3.add(r.p, DLP); r.fov = 56; return r; }
+  if (t < JT.EYE0) {                                       // 拉起，绕金字塔半圈到它背后，延时里昼夜飞转；日出时落到秦始皇身后
+    if (t > 18.6) {                                        // 最后一段直线落到他身后，不过冲
+      const K = KEYS[6], u = (t - K[0]) / (JT.EYE0 - K[0]), k = 1 - (1 - u) ** 2.2;
+      r.p = v3.lerp(K[1], PE, k); r.l = v3.add(r.p, ypDir(v3.lerp(K[2], KEYS[7][2], ease(u))));
+    } else { r.p = herm(t, 1); r.l = v3.add(r.p, ypDir(herm(t, 2))); }
+    if (Math.max(Math.abs(r.p[0] - PYR[0]), Math.abs(r.p[2] - PYR[2])) < PYR_TOP + 4) r.p[1] = Math.max(r.p[1], JT.PE[1]);   // 不钻进塔顶
+    r.fov = lerp(56, 46, ease(sstep(JT.LF1, 13.4, t))); return r;
+  }
+  if (t < JT.CUT_F) {                                      // 长焦推向太阳
+    r.p = PE; r.l = v3.add(PE, v3.n(v3.lerp(dSunH, sunDir(t), ease(sstep(JT.EYE0, 22.4, t)))));
+    r.fov = t < JT.ZOOM1 ? elog(46, 5.5, ease(sstep(JT.ZOOM0, JT.ZOOM1, t))) : lerp(5.5, 5.0, (t - JT.ZOOM1) / (JT.CUT_F - JT.ZOOM1)); return r;
+  }
+  // 三日连珠：低机位在士兵中间，朝着太阳；人飞起来以后镜头跟着升空 → 低头看地上的印痕 → 抬头看三颗太阳
+  r.p = v3.add(CAM_F, DIRLIFT, camLift(t));
+  const S = sunDir(t), d0 = v3.n([S[0], -0.2, S[2]]), d1 = v3.n(v3.add(S, [0, 0.35, 0])), d2 = v3.n([0.1, -1, 0.42]), d3 = v3.n(v3.add(S, [0, -0.05, 0]));
+  let d = v3.n(v3.lerp(d0, d1, ease(sstep(JT.LIFT0, 30.4, t))));
+  d = v3.n(v3.lerp(d, d2, ease(sstep(JT.DOWN0, 33.0, t))));
+  d = v3.n(v3.lerp(d, d3, ease(sstep(JT.UP0, JT.UP1, t))));
+  r.l = v3.add(r.p, d); r.fov = t < JT.UP0 ? 54 : elog(54, 17, ease(sstep(JT.UP0, 41.5, t)));
+  return r;
+}
+function shake(t) {
+  const e = 0.5 * sstep(JT.G0 + 0.8, JT.LIFT0, t) * (1 - sstep(JT.LIFT0 + 0.4, JT.LIFT0 + 1.6, t)) + 0.4 * Math.exp(-Math.abs(t - JT.CUT_F) * 0 - Math.max(t - JT.CUT_F, 0) * 6) * (t >= JT.CUT_F ? 1 : 0);
+  return [e * Math.sin(t * 41), e * Math.sin(t * 37 + 2), e * Math.sin(t * 53 + 4)].map(v => v * 0.012);
+}
+function detailAt(t, p) {
+  if (t >= JT.CUT_F) return 1;
+  if (t >= 14 || t < JT.DIVE0) return 0;
+  return 1 - sstep(260, 900, v3.len(v3.sub(p, G)));
+}
+function nearAt(t, p) {                                    // 小人那一块：按镜头到这一块的距离淡入淡出
+  if (t >= JT.CUT_F) return 1;
+  if (t >= 14 || t < JT.DIVE0) return 0;
+  const dx = Math.max(Math.abs(p[0] - G[0]) - STRIP[1], 0), dz = Math.max(G[2] - STRIP[2] - p[2], p[2] - G[2] - STRIP[3], 0), dy = Math.max(p[1] - 3, 0);
+  return 1 - sstep(22, 70, Math.hypot(dx, dy, dz));
+}
+
+// ---------- 2D 合成层 ----------
+const out = document.getElementById('out'), ctx = out.getContext('2d');
+const acc = Object.assign(document.createElement('canvas'), { width: W, height: H }), ax = acc.getContext('2d');
+const g1 = Object.assign(document.createElement('canvas'), { width: 480, height: 270 }), g1x = g1.getContext('2d');
+const g2 = Object.assign(document.createElement('canvas'), { width: 240, height: 135 }), g2x = g2.getContext('2d');
+const grains = [0, 1, 2, 3].map(k => { const c = Object.assign(document.createElement('canvas'), { width: 480, height: 270 }), x = c.getContext('2d'), im = x.createImageData(480, 270), r = rng(99 + k); for (let i = 0; i < im.data.length; i += 4) { const v = r() * 255; im.data[i] = im.data[i + 1] = im.data[i + 2] = v; im.data[i + 3] = 255; } x.putImageData(im, 0, 0); return c; });
+const SANS = '"PingFang SC", "Hiragino Sans GB", sans-serif', THIN = '"Helvetica Neue", "PingFang SC", sans-serif';
+const project = p => { const v = new THREE.Vector3(...p).project(camera); return [(v.x + 1) / 2 * W, (1 - v.y) / 2 * H, v.z]; };
+function text(c, x, y, s, font, color, alpha, align = 'left', spacing = '0px') {
+  if (alpha <= 0.001) return;
+  c.globalAlpha = alpha; c.font = font; c.fillStyle = color; c.textAlign = align; c.letterSpacing = spacing; c.fillText(s, x, y); c.letterSpacing = '0px';
+}
+function tag(p3, dx, dy, label, sub, t0, t1, t, color = '255,228,200') {   // 名牌：折线先长出来，字随后出现
+  const a = sstep(t0, t0 + 0.25, t) * (1 - sstep(t1 - 0.35, t1, t)); if (a <= 0) return;
+  const [x, y, z] = project(p3); if (z > 1) return;
+  const grow = sstep(t0, t0 + 0.45, t), ex = x + dx * 0.55, ey = y + dy, tx = x + dx, ty = y + dy;
+  ctx.save(); ctx.globalCompositeOperation = 'source-over'; ctx.shadowColor = 'rgba(0,0,0,0.9)'; ctx.shadowBlur = 10;
+  ctx.strokeStyle = `rgba(${color},0.85)`; ctx.lineWidth = 1.6; ctx.globalAlpha = a;
+  ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.stroke();
+  const L1 = Math.hypot(ex - x, ey - y), L2 = Math.abs(tx - ex), tot = (L1 + L2) * grow;
+  ctx.beginPath(); ctx.moveTo(x + (ex - x) / L1 * 6, y + (ey - y) / L1 * 6);
+  if (tot < L1) ctx.lineTo(x + (ex - x) * tot / L1, y + (ey - y) * tot / L1); else { ctx.lineTo(ex, ey); ctx.lineTo(ex + Math.sign(dx) * (tot - L1), ty); }
+  ctx.stroke();
+  const ta = a * sstep(t0 + 0.35, t0 + 0.7, t), al = dx < 0 ? 'right' : 'left', ox = dx < 0 ? -12 : 12;
+  text(ctx, tx + ox, ty + 14, label, `500 44px ${SANS}`, '#fff', ta, al, '3px');
+  if (sub) text(ctx, tx + ox, ty + 56, sub, `300 26px ${SANS}`, '#e8d7c8', ta * 0.9, al, '2px');
+  ctx.restore();
+}
+function glow(c, x, y, r, col, a) {
+  if (a <= 0.002) return;
+  const g = c.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, `rgba(${col},${a})`); g.addColorStop(0.25, `rgba(${col},${a * 0.35})`); g.addColorStop(1, `rgba(${col},0)`);
+  c.globalCompositeOperation = 'lighter'; c.globalAlpha = 1; c.fillStyle = g; c.fillRect(x - r, y - r, r * 2, r * 2);
+}
+// 天空：黎明的地平线微光 → 延时里的昼夜 → 日出 → 大气被吸走，天变得漆黑
+function drawSky(c, t, cam) {
+  const fw = new THREE.Vector3(); camera.getWorldDirection(fw);
+  const fh = v3.n([fw.x, 0, fw.z]), [, yH] = project(v3.add(cam, fh, 1e6)), l = light(t), at = atmos(t);
+  if (yH < -50 || at <= 0.01) return yH;
+  const ppr = pxOf(camera.fov), [sx, sy, sz] = project(v3.add(cam, sunDir(t), 1e6));
+  const day = sstep(JT.RISE0 - 0.3, JT.RISE0 + 2.5, t), tl = l - 0.26 - 0.74 * sstep(JT.RISE0, JT.RISE0 + 2.2, t);
+  c.save(); c.globalCompositeOperation = 'lighter'; c.globalAlpha = 1;
+  // 整片天：越往上越暗；按角度画，长焦时不会被放大成一整屏
+  const hTop = Math.min(0.9 * ppr, 2400), hBand = Math.min(0.09 * ppr, 600), tele = 0.35 + 0.65 * sstep(4, 30, camera.fov);
+  const top = [6 + 16 * day + 20 * tl, 7 + 20 * day + 24 * tl, 12 + 32 * day + 36 * tl], mid = [26 + 50 * day + 50 * tl, 14 + 42 * day + 44 * tl, 12 + 34 * day + 40 * tl], hor = [80 + 70 * day + 70 * tl, 34 + 60 * day + 56 * tl, 20 + 40 * day + 46 * tl];
+  const g = c.createLinearGradient(0, yH - hTop, 0, yH + hBand * 0.35);
+  const rgba = (v, a) => `rgba(${v.map(Math.round)},${a * tele})`;
+  g.addColorStop(0, rgba(top, 0)); g.addColorStop(0.45, rgba(top, at)); g.addColorStop(0.86, rgba(mid, at)); g.addColorStop(0.965, rgba(hor, at)); g.addColorStop(1, rgba(hor, 0));
+  c.fillStyle = g; c.fillRect(0, yH - hTop, W, hTop + hBand);
+  if (sz < 1) {                                             // 太阳那一侧的地平线更亮（太阳还在地平线下时就是曙光）
+    const r = Math.min(0.55 * ppr, 1600), cy = Math.max(sy, yH - 0.01 * ppr), a = at * (0.28 + 0.3 * day);
+    c.beginPath(); c.rect(0, 0, W, yH + hBand * 0.3); c.clip();
+    c.translate(sx, cy); c.scale(1, 0.45);
+    const gg = c.createRadialGradient(0, 0, 0, 0, 0, r);
+    gg.addColorStop(0, `rgba(255,165,95,${a})`); gg.addColorStop(0.35, `rgba(190,90,50,${a * 0.35})`); gg.addColorStop(1, 'rgba(120,50,30,0)');
+    c.fillStyle = gg; c.fillRect(-r, -r, 2 * r, 2 * r);
+  }
+  c.restore();
+  return yH;
+}
+// 三颗太阳：前面那颗最亮，另外两颗在它后面，只露出一点边——叠成一只眼睛
+function drawSuns(c, t, cam, yH) {
+  if (t < JT.RISE0 - 0.2) return;
+  const S = sunDir(t), [x, y, z] = project(v3.add(cam, S, 1e6)); if (z > 1) return;
+  const grow = 1 + 0.5 * sstep(31, 42, t), R1 = Math.tan(1.1 * deg * grow) * pxOf(camera.fov), at = atmos(t), low = 1 - sstep(1, 6, sunEl(t));
+  const suns = [[0.3, 0.2, 1.75, '205,72,40'], [-0.24, -0.15, 1.36, '255,146,62'], [0, 0, 1, '255,246,228']];
+  c.save();
+  if (at > 0.02 && yH < H) { c.beginPath(); c.rect(0, 0, W, Math.max(yH - 1, 0)); c.clip(); }
+  glow(c, x, y, Math.min(R1 * 9 + 60, 900), '255,190,120', 0.55 * (0.4 + 0.6 * at) * clamp(60 / R1, 0.25, 1));
+  for (const [ox, oy, k, col] of suns) {
+    const cx = x + ox * R1, cy = y + oy * R1, r = R1 * k;
+    const g = c.createRadialGradient(cx, cy, 0, cx, cy, r);
+    const front = k === 1, core = front ? (low > 0.5 ? '255,215,160' : '255,252,240') : col;
+    g.addColorStop(0, `rgba(${core},1)`); g.addColorStop(0.7, `rgba(${front ? '255,226,180' : col},1)`); g.addColorStop(0.97, `rgba(${front ? '255,170,100' : col.split(',').map(v => Math.round(v * 0.55)).join(',')},1)`); g.addColorStop(1, `rgba(${front ? '255,150,90' : col.split(',').map(v => Math.round(v * 0.3)).join(',')},1)`);
+    c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1; c.fillStyle = g; c.beginPath(); c.arc(cx, cy, r, 0, Math.PI * 2); c.fill();
+  }
+  glow(c, x, y, R1 * 1.6, '255,240,215', 0.35);
+  c.restore();
+}
+
+// 秦始皇：站在塔顶北缘，背对镜头，举起长剑——“成计算机队列！”。2D 剪影（暗色填充 + 逆光描边），位置按 3D 投影
+const EMP = JT.EMP;
+function drawEmperor(c, t) {
+  if (t > JT.PYR_TL) return;
+  const cam = camera.position.toArray();
+  if (pyrBlocks(cam, [EMP[0], EMP[1] + 1.0, EMP[2]])) return;
+  const [fx, fy, fz] = project(EMP), [hx, hy, hz] = project([EMP[0], EMP[1] + 1.8, EMP[2]]);
+  if (fz > 1 || hz > 1) return;
+  const s = (fy - hy) / 1.8; if (s < 2 || s > 2000) return;
+  const X = x => fx + x * s, Y = y => fy - y * s;
+  const a = lerp(lerp(38, 4, ease(sstep(0, JT.FIRE, t))), 168, ease(sstep(9, 11, t))) * deg;   // 右臂：长剑往上一举；算起来以后剑垂在身侧
+  const sh = [0.24, 1.43], hand = [sh[0] + 0.62 * Math.sin(a), sh[1] + 0.62 * Math.cos(a)], tip = [hand[0] + 1.05 * Math.sin(a - 0.04), hand[1] + 1.05 * Math.cos(a - 0.04)];
+  const rim = 0.45 + 0.4 * sstep(JT.FIRE, JT.FIRE + 0.1, t) * (0.8 + 0.2 * Math.sin(t * 29));
+  c.save(); c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1; c.lineJoin = 'round';
+  const body = new Path2D();                                            // 长袍、肩、颈
+  body.moveTo(X(-0.5), Y(0)); body.lineTo(X(0.52), Y(0)); body.quadraticCurveTo(X(0.36), Y(0.7), X(0.27), Y(1.08));
+  body.quadraticCurveTo(X(0.31), Y(1.36), X(0.25), Y(1.45)); body.lineTo(X(0.08), Y(1.5)); body.lineTo(X(0.06), Y(1.56));
+  body.lineTo(X(-0.06), Y(1.56)); body.lineTo(X(-0.08), Y(1.5)); body.lineTo(X(-0.26), Y(1.45)); body.quadraticCurveTo(X(-0.33), Y(1.3), X(-0.3), Y(1.08));
+  body.quadraticCurveTo(X(-0.4), Y(0.6), X(-0.5), Y(0)); body.closePath();
+  const head = new Path2D(); head.ellipse(X(0), Y(1.64), 0.1 * s, 0.115 * s, 0, 0, Math.PI * 2);
+  const crown = new Path2D(); crown.rect(X(-0.21), Y(1.81), 0.42 * s, 0.035 * s); crown.rect(X(-0.06), Y(1.78), 0.12 * s, 0.06 * s);   // 冕：头顶一块平板
+  const arm = new Path2D();                                             // 右臂 + 垂下的大袖
+  const n = [Math.cos(a), -Math.sin(a)];
+  arm.moveTo(X(sh[0] - 0.06), Y(sh[1] - 0.06)); arm.lineTo(X(hand[0] - 0.05 * n[0]), Y(hand[1] - 0.05 * n[1])); arm.lineTo(X(hand[0] + 0.05 * n[0]), Y(hand[1] + 0.05 * n[1]));
+  arm.quadraticCurveTo(X(sh[0] + 0.5 * Math.sin(a) + 0.12), Y(sh[1] + 0.5 * Math.cos(a) - 0.32), X(sh[0] + 0.05), Y(sh[1] - 0.3)); arm.closePath();
+  c.fillStyle = 'rgb(7,5,4)';
+  for (const p of [body, head, crown, arm]) c.fill(p);
+  c.strokeStyle = `rgba(255,170,110,${rim})`; c.lineWidth = Math.max(1, s * 0.012);
+  for (const p of [body, head, crown, arm]) c.stroke(p);
+  for (const dx of [-0.18, -0.12, 0.12, 0.18]) { c.beginPath(); c.moveTo(X(dx), Y(1.79)); c.lineTo(X(dx), Y(1.7)); c.strokeStyle = 'rgba(20,14,10,1)'; c.lineWidth = Math.max(1, s * 0.01); c.stroke(); }   // 冕旒
+  c.beginPath(); c.moveTo(X(hand[0]), Y(hand[1])); c.lineTo(X(tip[0]), Y(tip[1])); c.strokeStyle = 'rgba(214,170,110,0.95)'; c.lineWidth = Math.max(1.2, s * 0.022); c.lineCap = 'round'; c.stroke();   // 青铜长剑
+  c.restore();
+  const gt = Math.exp(-Math.abs(t - JT.FIRE) / 0.12);
+  glow(c, X(tip[0]), Y(tip[1]), Math.min(26 + 90 * gt, s * 0.6 + 90 * gt), '255,236,200', 0.9 * gt + 0.15 * (1 - sstep(9, 10, t)));                          // 剑尖一闪
+}
+
+const fireAmt = t => sstep(JT.FIRE, JT.FIRE + 0.1, t) * (1 - 0.35 * sstep(JT.RISE0, JT.RISE0 + 2, t)) * (1 - sstep(JT.G0, JT.LIFT0 + 0.5, t));
+function drawFires(c, t, cam) {                            // 塔顶四鼎的火：远处看，就是金字塔尖上的四点火光
+  const a = fireAmt(t); if (a <= 0.01 || t > JT.PYR_TL) return;
+  DING.forEach(([x, y, z], i) => {
+    const p = [x, y + 2.2, z], [sx, sy, sz] = project(p); if (sz > 1) return;
+    if (pyrBlocks(cam, p)) return;
+    const dist = v3.len(v3.sub(p, cam)), s = pxOf(camera.fov) / dist, fl = 0.8 + 0.2 * Math.sin(t * 29 + i * 2) * Math.sin(t * 11 + i * 3);
+    const big = sstep(4, 60, s);
+    glow(c, sx, sy, clamp(5 * s, 5, 700), '255,170,90', a * fl * lerp(0.9, 0.7, big));
+    glow(c, sx, sy, clamp(1.6 * s, 2.5, 220), '255,236,190', a * fl * lerp(0.9, 0.6, big));
+  });
+}
+function render(t) {
+  t = clamp(t, 0, DUR);
+  const c = camAt(t), sh = shake(t);
+  const ds = demoState(t);
+  U.uT.value = t; U.uClock.value = clockAt(t); U.uLight.value = light(t); U.uSunAmt.value = sstep(JT.RISE0, JT.RISE0 + 1.8, t);
+  U.uSunDir.value.set(...sunDir(Math.max(t, JT.RISE0 + 1))); U.uCheer.value = sstep(JT.CHEER0, JT.CHEER0 + 0.3, t) * (1 - sstep(JT.CHEER1 - 0.8, JT.CHEER1, t));
+  U.uProg.value = clamp((t - JT.RUN0 - 0.3) / (JT.TL1 - JT.RUN0 - 0.3), 0, 1); U.uAtm.value = atmos(t);
+  U.uTorch.value = (1 - light(t)) * (1 - sstep(JT.TL1 - 0.2, JT.DONE + 0.3, t)) * sstep(JT.FIRE, JT.FIRE + 0.5, t);
+  U.uStar.value = (1 - 0.92 * light(t) * atmos(t)) * (1 + 0.6 * (1 - atmos(t)));
+  U.uDR.value.set(...ds.r); U.uDB.value.set(...ds.b);
+  U.uDetail.value = detailAt(t, c.p); U.uNear.value = nearAt(t, c.p); U.uFire.value = fireAmt(t);
+  for (const m of pyrMeshes) m.visible = t < JT.PYR_TL;
+  camera.fov = c.fov; U.uPx.value = pxOf(c.fov);
+  const dist = Math.max(c.p[1], 2);
+  camera.position.set(c.p[0] + sh[0] * dist, c.p[1] + sh[1] * dist, c.p[2] + sh[2] * dist);
+  camera.near = clamp(dist * 0.01, 0.05, 5); camera.far = 3e6; camera.updateProjectionMatrix();
+  camera.lookAt(...c.l); camera.updateMatrixWorld();
+  gl.render(scene, camera);
+
+  ax.globalAlpha = 1; ax.globalCompositeOperation = 'source-over'; ax.drawImage(gl.domElement, 0, 0);
+  const cam = camera.position.toArray();
+  const yH = drawSky(ax, t, cam);
+  drawSuns(ax, t, cam, yH);
+  // 金字塔四角的青铜大鼎：“成计算机队列！”时同时燃起（鼎在画面两侧外面，火光从边上漫进来）
+  if (t > JT.FIRE && t < JT.DIVE1) {
+    const dt = t - JT.FIRE, k = (1 - sstep(1.4, 2.4, t));
+    for (const [i, x] of [[0, -160], [1, W + 160]]) {
+      const fl = 0.8 + 0.2 * Math.sin(t * 29 + i * 2) * Math.sin(t * 11 + i);
+      glow(ax, x, H * 0.62, 520 + 300 * Math.exp(-dt / 0.3), '255,150,70', (0.5 * Math.exp(-dt / 0.4) + 0.32 * fl) * k);
+    }
+  }
+  drawFires(ax, t, cam);
+  drawEmperor(ax, t);
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1; ctx.filter = 'none';
+  ctx.drawImage(acc, 0, 0);
+  g1x.filter = 'blur(3px)'; g1x.clearRect(0, 0, 480, 270); g1x.drawImage(acc, 0, 0, 480, 270);
+  g2x.filter = 'blur(5px)'; g2x.clearRect(0, 0, 240, 135); g2x.drawImage(acc, 0, 0, 240, 135);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.55; ctx.drawImage(g1, 0, 0, W, H);
+  ctx.globalAlpha = 0.5; ctx.drawImage(g2, 0, 0, W, H);
+  // 号令的那一下：全场一亮
+  const wf = 0.35 * Math.exp(-Math.max(t - JT.FIRE, 0) / 0.12) * (t > JT.FIRE ? 1 : 0); if (wf > 0.01) { ctx.globalAlpha = wf; ctx.fillStyle = '#ffe2c0'; ctx.fillRect(0, 0, W, H); }
+  ctx.globalCompositeOperation = 'screen'; ctx.globalAlpha = 0.035; ctx.drawImage(grains[Math.floor(t * 30) % 4], 0, 0, W, H);
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 1.05);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.6)'); ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  drawText(t);
+  drawHud(t);
+}
+
+function band(y, h, a) {                                   // 字后面垫一层柔和的暗底
+  if (a <= 0.01) return;
+  ctx.save(); ctx.shadowBlur = 0; ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  const g = ctx.createLinearGradient(0, y - h, 0, y + h); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(0.5, `rgba(0,0,0,${0.5 * a})`); g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, y - h, W, 2 * h); ctx.restore();
+}
+function line(t0, t1, t, fade = 0.35) { return sstep(t0, t0 + fade, t) * (1 - sstep(t1 - fade, t1, t)); }
+function drawText(t) {
+  ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.92)'; ctx.shadowBlur = 16;
+  // 开场
+  const a0 = 1 - sstep(3.05, 3.45, t);
+  text(ctx, W / 2, 210, '三千万人', `500 112px ${SANS}`, '#fff', a0, 'center', '18px');
+  text(ctx, W / 2, 292, '组成一台计算机', `300 54px ${SANS}`, '#f1e4d6', a0 * sstep(1.0, 1.4, t), 'center', '10px');
+  // 与门
+  if (t > JT.DIVE1 && t < JT.PULL0 + 0.5) {
+    const [p1, p2, p3] = SOLDIERS.map(([x, z]) => [x, 1.85, z]);
+    tag(p1, -300, -170, '入1', null, 5.75, JT.PULL0 + 0.2, t);
+    tag(p2, 320, 120, '入2', null, 5.9, JT.PULL0 + 0.2, t);
+    tag(p3, 260, -230, '出', null, 6.05, JT.PULL0 + 0.2, t);
+    text(ctx, W / 2, 120, '黑旗 = 1　　白旗 = 0', `300 34px ${SANS}`, '#efe3d6', line(5.85, JT.PULL0 + 0.1, t), 'center', '6px');
+    band(945, 90, line(6.55, JT.PULL0 + 0.4, t));
+    text(ctx, W / 2, 960, '两人都举黑旗，他才举黑旗', `400 50px ${SANS}`, '#fff', line(6.55, 8.05, t), 'center', '6px');
+    text(ctx, W / 2, 960, '三个士兵，就是一个“与门”', `400 50px ${SANS}`, '#fff', line(8.1, JT.PULL0 + 0.4, t), 'center', '6px');
+  }
+  text(ctx, W / 2, 230, '它要算出：太阳什么时候升起', `400 56px ${SANS}`, '#fff', line(12.3, 15.8, t), 'center', '8px');
+  band(915, 120, line(16.3, 20.3, t));
+  text(ctx, W / 2, 900, '算出来了：今天日出', `400 56px ${SANS}`, '#fff', line(16.3, 20.3, t), 'center', '8px');
+  text(ctx, W / 2, 966, '恒纪元开始', `300 36px ${SANS}`, '#f1e4d6', line(16.7, 20.3, t), 'center', '8px');
+  text(ctx, W / 2, 180, '可那不是一颗太阳', `400 60px ${SANS}`, '#fff', line(21.35, JT.CUT_F - 0.05, t, 0.25), 'center', '10px');
+  band(925, 90, line(23.0, JT.CUT_F - 0.05, t, 0.3));
+  text(ctx, W / 2, 940, '三颗太阳，连成了一条线', `300 46px ${SANS}`, '#ffe6cf', line(23.0, JT.CUT_F - 0.05, t, 0.3), 'center', '8px');
+  band(212, 100, line(JT.TXT_LIFT[0], JT.TXT_PRINT[1], t));
+  text(ctx, W / 2, 230, '三千万人，像蚁群一样被吸上了天', `400 56px ${SANS}`, '#fff', line(...JT.TXT_LIFT, t), 'center', '8px');
+  text(ctx, W / 2, 230, '血液在真空里沸腾，化成一团团冰晶云', `400 56px ${SANS}`, '#fff', line(...JT.TXT_ICE, t), 'center', '8px');
+  text(ctx, W / 2, 230, '地上只留下电路的印痕', `400 56px ${SANS}`, '#fff', line(...JT.TXT_PRINT, t), 'center', '8px');
+  { const a = line(JT.TXT_END1 - 0.3, DUR + 1, t, 0.8); if (a > 0) { ctx.save(); ctx.shadowBlur = 0; const g = ctx.createLinearGradient(0, 700, 0, H); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(0.35, `rgba(0,0,0,${0.55 * a})`); g.addColorStop(1, `rgba(0,0,0,${0.7 * a})`); ctx.globalAlpha = 1; ctx.fillStyle = g; ctx.fillRect(0, 700, W, H - 700); ctx.restore(); } }
+  text(ctx, W / 2, 820, '它算准了日出，', `300 58px ${SANS}`, '#fff', line(JT.TXT_END1, DUR + 1, t, 0.6), 'center', '8px');
+  text(ctx, W / 2, 900, '却没算到，那是三颗太阳', `400 58px ${SANS}`, '#fff', line(JT.TXT_END2, DUR + 1, t, 0.6), 'center', '8px');
+  text(ctx, W / 2, 990, '第 184 号文明　·　毁于“三日连珠”', `300 30px ${SANS}`, '#e2d2c2', line(JT.TXT_END3, DUR + 1, t, 0.8), 'center', '6px');
+  ctx.restore(); ctx.globalAlpha = 1;
+}
+function drawHud(t) {
+  ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.9)'; ctx.shadowBlur = 12;
+  const x = W - 80, y = 900;
+  const a1 = line(JT.TL0 - 0.2, JT.CHEER1, t);
+  if (a1 > 0) {
+    const done = t >= JT.DONE, days = Math.floor(JT.DAYS * clamp((t - JT.TL0) / (JT.TL1 - JT.TL0), 0, 1));
+    text(ctx, x, y, done ? '计算完成' : '人列计算机 · 已运行', `300 26px ${SANS}`, '#d8c6b6', a1, 'right', '4px');
+    text(ctx, x, y + 58, done ? '1 年 4 个月' : `第 ${days} 天`, `200 54px ${THIN}`, '#fff', a1, 'right', '2px');
+  }
+  const a2 = line(JT.CUT_F + 0.15, JT.TXT_PRINT[1], t);
+  if (a2 > 0) {
+    const g = gravity(t);
+    text(ctx, x, y, '地表重力', `300 26px ${SANS}`, '#d8c6b6', a2, 'right', '4px');
+    text(ctx, x, y + 58, (g < -0.005 ? '−' : '') + Math.abs(g).toFixed(2) + ' g', `200 54px ${THIN}`, g < 0.3 ? '#ffd2b0' : '#fff', a2, 'right', '2px');
+  }
+  ctx.restore(); ctx.globalAlpha = 1;
+}
+
+// ---------- 预览播放（同阶梯计划）：点画面带声音播放，渲染工具会停掉这个循环 ----------
+const snd = document.getElementById('snd'), barI = document.querySelector('#bar i');
+let cur = 0, last = performance.now(), playing = false;
+function loop(now) {
+  if (!snd.paused) cur = snd.currentTime; else if (playing) cur = Math.min(cur + (now - last) / 1000, DUR);
+  last = now; render(cur); barI.style.width = (cur / DUR * 100) + '%'; if (snd.ended || cur >= DUR) playing = false;
+  requestAnimationFrame(loop);
+}
+out.addEventListener('click', () => { playing = !playing; if (playing) { if (cur >= DUR) cur = 0; snd.currentTime = cur; snd.play().catch(() => {}); } else snd.pause(); });
+document.addEventListener('keydown', e => { if (e.code === 'Space') out.click(); });
+document.getElementById('bar').addEventListener('click', e => { cur = e.clientX / innerWidth * DUR; snd.currentTime = cur; });
+render(0);
+requestAnimationFrame(loop);
+</script>
+<script src="播放设置.js"></script>
+</body>
+</html>

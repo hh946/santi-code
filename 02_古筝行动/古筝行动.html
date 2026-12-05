@@ -1,0 +1,827 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>古筝行动小样 v7</title>
+<style>
+  html, body { margin: 0; background: #000; height: 100%; overflow: hidden; }
+  #out { display: block; width: 100vw; height: 56.25vw; max-height: 100vh; max-width: 177.78vh; margin: auto; position: absolute; inset: 0; cursor: pointer; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; height: 6px; background: #222; cursor: pointer; }
+  #bar i { display: block; height: 100%; width: 0; background: #f4986a; }
+  #tip { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); color: #777; font: 13px sans-serif; }
+</style>
+</head>
+<body>
+<canvas id="out" width="1920" height="1080"></canvas>
+<div id="bar"><i></i></div>
+<div id="tip">点画面：带声音播放 / 暂停　·　点底部进度条：跳转</div>
+<audio id="snd" src="audio/古筝行动_小样_v7.wav" preload="auto"></audio>
+<script src="../lib/three.min.js"></script>
+<script src="古筝行动_小样_v7_数据.js"></script>
+<script>
+// 古筝行动小样 v7：全片（分镜 v8）。前 19 秒同小样 v6。
+// 0–8 秒   丝旁斜侧：吊灯先被切掉 → 船员走来，正侧面慢动作穿过丝、扑倒 → 升起看整艘船穿过丝阵
+// 8–16 秒  驾驶楼过丝阵：船员塌下、救生艇荡下落水、桅杆滑倒
+// 16–19 秒 快进到船尾出丝阵；曲轴从右舷撞穿一个洞飞进河里，冒黑烟，主机停了，船靠惯性直着漂
+// 19.7 秒  切到前面拐弯处的河面上：河道缓缓往右拐，船没拐，船首左舷斜着擦进左岸
+// 21.5–24.5 秒 船体上半截是一片片硬钢板：自下而上先后起步，往前滑、同时绕船尾往岸那边偏，像一叠被推开的牌散成扇形（不放慢）
+// 24.5–29.5 秒 升起拉远，画面暗下去出片名
+// 诠释：走路的船员、吊灯、救生艇、桅杆、曲轴破洞、河道拐弯都是本片诠释；血用黑色。
+const DUR = FD.DUR, W = 1920, H = 1080;
+const { V, WALK, XM0, ZM, W0, NW, DECK, GAIT, PHI_C, E_LOOK0, E_LOOK1, E_FALL, TH_ACC, TH_MAX, TAU_C, XS0, LAMP_X, LAMP_Z, LAMP_H, TAU_LAMP, TAU_LAMP_LAND, T_CUT, T_LAND, T_HIT,
+  MAST_X, TAU_MAST, TAU_MAST_LAND, BOAT_XF, BOAT_XR, BOAT_Z, BOAT_TOP, BOAT_H, TAU_BOAT_F, TAU_BOAT_R, TAU_SPLASH, TAU_STERN, TAU_CRANK, TAU_CRANK_LAND, TAU_CRASH, TAU_SLIDE, STUB, PIV_X } = FD;
+
+// ---------- 工具 ----------
+function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let x = Math.imul(seed ^ seed >>> 15, 1 | seed); x = x + Math.imul(x ^ x >>> 7, 61 | x) ^ x; return ((x ^ x >>> 14) >>> 0) / 4294967296; }; }
+const R = rng(20261026);
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const sstep = (a, b, x) => { const u = clamp((x - a) / (b - a), 0, 1); return u * u * (3 - 2 * u); };
+const lerp = (a, b, u) => a + (b - a) * u;
+const v3 = { sub: (a, b) => a.map((v, i) => v - b[i]), n: a => { const l = Math.hypot(...a); return a.map(v => v / l); }, lerp: (a, b, k) => a.map((v, i) => v + (b[i] - v) * k) };
+const simT = t => FD.tau(t);
+const SUN = v3.n([-0.68, 0.14, -0.72]);                                       // 落日从左舷那边的山脊上斜照过来（原文：从侧面山脊上照过来的落日光芒）
+const M4 = () => new THREE.Matrix4(), T4 = v => M4().makeTranslation(v.x, v.y, v.z), T3 = (x, y, z) => M4().makeTranslation(x, y, z);
+// 船体坐标 → 世界：转向前只平移；转向后绕 y 转 θ（船首从 +x 转向 −z，也就是往左拐）
+function shipMat(tau, dx = 0) { const [x, z, th] = FD.shipPose(tau); const m = M4().makeRotationY(th); m.setPosition(x, 0, z); if (dx) m.multiply(T3(dx, 0, 0)); return m; }
+const uOf = tau => tau - TAU_SLIDE;
+// 第 s 片的刚体变换（船体坐标里）：绕船尾 (PIV_X, 0) 转 ψ，再沿转后的船首方向滑 D
+function plateMat(s, u) { const D = FD.sliceD(s, u), ps = FD.slicePsi(s, u), c = Math.cos(ps), sn = Math.sin(ps); return T3(c * D, 0, -sn * D).multiply(T3(PIV_X, 0, 0)).multiply(M4().makeRotationY(ps)).multiply(T3(-PIV_X, 0, 0)); }
+
+// ---------- 天空、水、河岸 ----------
+const NOISE_GLSL = `
+  float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  float vn2(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
+  float fbm2(vec2 p) { float s = 0.0, a = 0.5; for (int i = 0; i < 5; i++) { s += a * vn2(p); p = p * 2.03 + 17.1; a *= 0.5; } return s; }`;
+const SKY_GLSL = NOISE_GLSL + `
+  uniform vec3 uSun;
+  vec3 sky(vec3 d) {
+    float el = d.y, sd = max(dot(d, uSun), 0.0);
+    vec3 c = mix(vec3(1.0, 0.50, 0.20), vec3(0.86, 0.28, 0.20), smoothstep(0.0, 0.12, el));
+    c = mix(c, vec3(0.34, 0.13, 0.22), smoothstep(0.08, 0.35, el));
+    c = mix(c, vec3(0.06, 0.05, 0.12), smoothstep(0.3, 0.95, el));
+    c += vec3(1.0, 0.5, 0.18) * pow(sd, 5.0) * 0.6 * smoothstep(-0.1, 0.05, el) + vec3(1.0, 0.75, 0.45) * pow(sd, 70.0) * 0.9;
+    vec2 cp = d.xz / max(el + 0.04, 0.02) * 0.35;
+    float cl = smoothstep(0.42, 0.72, fbm2(cp * vec2(0.6, 2.2) + 3.0)) * smoothstep(0.02, 0.07, el) * (1.0 - smoothstep(0.25, 0.5, el));
+    vec3 cc = mix(vec3(0.16, 0.05, 0.09), vec3(1.0, 0.45, 0.28), pow(sd, 1.5) * 0.9 + 0.1) * 1.25;
+    c = mix(c, cc, cl * 0.85);
+    c += vec3(1.0, 0.96, 0.85) * smoothstep(0.99955, 0.9998, sd) * 4.0;
+    float az = atan(d.z, d.x);
+    float ridge = 0.022 + 0.03 * vn2(vec2(az * 4.0, 1.0)) + 0.012 * vn2(vec2(az * 15.0, 3.0));
+    float m = 1.0 - smoothstep(ridge - 0.002, ridge + 0.002, el);
+    vec3 hill = mix(vec3(0.05, 0.025, 0.03), c * 0.55, 0.35 * (1.0 - smoothstep(ridge - 0.03, ridge, el)) + 0.25);
+    c = mix(c, hill, m);
+    if (el < 0.0) c = mix(c, vec3(0.06, 0.03, 0.03), smoothstep(0.0, -0.08, el));
+    return c;
+  }
+  vec3 fogMix(vec3 col, vec3 wp, vec3 cp) { vec3 v = wp - cp; float d = length(v); vec3 hz = sky(normalize(vec3(v.x, max(v.y, 0.0) * 0.3 + 0.01, v.z))); return mix(col, hz, 1.0 - exp(-d / 1600.0)); }`;
+// 河岸：水边先是一道 2.6 米高的土坎和一片平地（船首撞上来、薄片掉上去的地方），往外 55 米才是山坡；河道在 XB 以后往右（+z）拐
+function G(x, z) {
+  const s = Math.abs(z - FD.zc(x)) / Math.sqrt(1 + FD.zcp(x) ** 2) - 75;
+  if (s < 0) return Math.max(-10, s * 0.5);
+  return 2.6 * sstep(0, 7, s) + 0.3 * Math.sin(x * 0.05 + z * 0.03) * sstep(4, 12, s) + Math.min(19, Math.max(0, s - 55) * 0.5)
+    + (5 * Math.sin(x * 0.012 + 1.3) * Math.sin(z * 0.011 + 0.4) + 3 * Math.sin(x * 0.027 + z * 0.02)) * sstep(60, 110, s) + Math.max(0, s - 150) * 0.2;
+}
+// 丝在物体上留下的线：按船体坐标的高度画（船转向、薄片滑开以后线还在原处）；只有已经穿过丝的部分（船体坐标 x ≥ uCutX）才有线
+const WIRE_GLSL = `
+  float wireLine(vec3 loc, vec3 N, float cutX) {
+    if (loc.x < cutX) return 0.0;
+    float y = loc.y;
+    float d = abs(fract((y - ${W0.toFixed(3)}) / 0.5 + 0.5) - 0.5) * 0.5;
+    float w = max(fwidth(y), 1e-4);
+    float sharp = 0.8 * max(1.0 - d / (w * 1.3), 0.0) * smoothstep(0.1, 0.04, w);
+    float far = 0.05 * smoothstep(0.04, 0.3, w);
+    return (sharp + far) * (1.0 - abs(N.y));
+  }`;
+
+const gl = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, alpha: true, premultipliedAlpha: true, powerPreference: 'high-performance' });
+gl.setPixelRatio(1); gl.setSize(W, H, false); gl.setClearColor(0x000000, 1);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(19, W / H, 0.03, 9000);
+const F = a => new Float32Array(a);
+const pxOf = fov => (H / 2) / Math.tan(fov / 2 * Math.PI / 180);
+const skyUni = { uSun: { value: new THREE.Vector3(...SUN) }, uGain: { value: 1 } };
+const GAIN = skyUni.uGain;
+const skyMesh = new THREE.Mesh(new THREE.SphereGeometry(5000, 64, 32), new THREE.ShaderMaterial({
+  uniforms: skyUni, side: THREE.BackSide, depthWrite: false,
+  vertexShader: `varying vec3 vD; void main() { vD = position; vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_Position = p.xyww; }`,
+  fragmentShader: SKY_GLSL + `uniform float uGain; varying vec3 vD; void main() { gl_FragColor = vec4(sky(normalize(vD)) * uGain, 1.0); }`,
+}));
+skyMesh.renderOrder = -10; skyMesh.frustumCulled = false; scene.add(skyMesh);
+const waterUni = { uSun: skyUni.uSun, uGain: GAIN, uT: { value: 0 }, uShipInv: { value: M4() } };
+scene.add(Object.assign(new THREE.Mesh(new THREE.PlaneGeometry(9000, 9000).rotateX(-Math.PI / 2), new THREE.ShaderMaterial({
+  uniforms: waterUni,
+  vertexShader: `varying vec3 vWP; void main() { vec4 w = modelMatrix * vec4(position, 1.0); vWP = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: SKY_GLSL + `
+    uniform float uT, uGain; uniform mat4 uShipInv; varying vec3 vWP;
+    float wv(vec2 p) { return vn2(p * 0.35 + vec2(uT * 0.35, uT * 0.2)) * 0.6 + vn2(p * 1.3 - vec2(uT * 0.6, -uT * 0.4)) * 0.4; }
+    void main() {
+      vec2 q = vWP.xz; float e = 0.3;
+      vec2 gr = vec2(wv(q + vec2(e, 0)) - wv(q - vec2(e, 0)), wv(q + vec2(0, e)) - wv(q - vec2(0, e))) / (2.0 * e);
+      vec3 V = normalize(cameraPosition - vWP), N = normalize(vec3(-gr.x * 0.35, 1.0, -gr.y * 0.35));
+      vec3 Rf = reflect(-V, N); Rf.y = abs(Rf.y);
+      float fr = 0.03 + 0.97 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+      vec3 col = vec3(0.025, 0.03, 0.035) + sky(Rf) * fr * 1.1;
+      col += vec3(1.0, 0.72, 0.35) * pow(max(dot(Rf, uSun), 0.0), 220.0) * 6.0 * (0.4 + 0.6 * step(0.55, vn2(q * 2.5 + uT)));
+      vec3 o = (uShipInv * vec4(vWP, 1.0)).xyz, Rl = mat3(uShipInv) * Rf; float occ = 0.0;   // 船在水里的倒影：在船体坐标里算
+      for (int i = 0; i < 2; i++) { float zz = i == 0 ? -15.0 : 15.0; float t2 = (zz - o.z) / Rl.z; vec3 h2 = o + Rl * t2; if (t2 > 0.0 && h2.x > -110.0 && h2.x < 110.0 && h2.y < 12.3 + step(h2.x, -84.0) * 10.0) occ = 1.0; }
+      col = mix(col, vec3(0.02, 0.012, 0.012), occ * 0.85);
+      col = fogMix(col, vWP, cameraPosition);
+      gl_FragColor = vec4(col * uGain, 1.0);
+    }`,
+})), { renderOrder: 0 }));
+const groundGeo = new THREE.PlaneGeometry(2400, 1600, 600, 400).rotateX(-Math.PI / 2);
+{ const p = groundGeo.attributes.position; for (let i = 0; i < p.count; i++) p.setY(i, G(p.getX(i), p.getZ(i))); groundGeo.computeVertexNormals(); }
+scene.add(Object.assign(new THREE.Mesh(groundGeo, new THREE.ShaderMaterial({
+  uniforms: { uSun: skyUni.uSun, uGain: GAIN },
+  vertexShader: `varying vec3 vWP, vN; void main() { vec4 w = modelMatrix * vec4(position, 1.0); vWP = w.xyz; vN = normal; gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: SKY_GLSL + `
+    uniform float uGain; varying vec3 vWP, vN;
+    void main() {
+      vec3 N = normalize(vN); float n = fbm2(vWP.xz * 0.08);
+      vec3 base = mix(vec3(0.16, 0.12, 0.07), vec3(0.26, 0.18, 0.10), n);
+      base = mix(base, vec3(0.24, 0.15, 0.09), smoothstep(0.75, 0.55, N.y));
+      vec3 col = base * (1.1 * vec3(0.95, 0.55, 0.45) * (0.6 + 0.4 * N.y) + vec3(1.0, 0.62, 0.32) * 1.8 * max(dot(N, uSun), 0.0));
+      gl_FragColor = vec4(fogMix(col, vWP, cameraPosition) * uGain, 1.0);
+    }`,
+})), { renderOrder: 1 }));
+
+// ---------- 薄片：丝把船按高度切成 51 片（第 s 片在第 s−1 根和第 s 根丝之间；0 是吃水线以下，50 是最高那根丝以上）----------
+// 船上所有几何体都按丝的高度裁开，每个顶点记下自己属于哪一片；撞岸以后每片在着色器里沿船体 x 往前平移 uD[s]
+const NB = 51;
+const bandOf = y => clamp(Math.floor((y - W0) / 0.5) + 1, 0, NB - 1);
+const bandLo = b => b === 0 ? -1e9 : W0 + 0.5 * (b - 1), bandHi = b => b === NB - 1 ? 1e9 : W0 + 0.5 * b;
+function clipAx(P, ax, lo, hi) {                                                   // 多边形按 lo ≤ 第 ax 个坐标 ≤ hi 裁剪（保持绕序）
+  const cl = (Q, f) => { const o = []; for (let i = 0; i < Q.length; i++) { const a = Q[i], b = Q[(i + 1) % Q.length], fa = f(a), fb = f(b); if (fa >= 0) o.push(a); if ((fa >= 0) !== (fb >= 0)) { const u = fa / (fa - fb); o.push(a.map((v, k) => v + (b[k] - v) * u)); } } return o; };
+  return cl(cl(P, q => q[ax] - lo), q => hi - q[ax]);
+}
+const clipY = (P, lo, hi) => clipAx(P, 1, lo, hi);
+const XSUB0 = 50;
+const SH = { uD: { value: new Float32Array(NB) }, uPsi: { value: new Float32Array(NB) }, uCutX: { value: -1e9 } };
+// kind：0 普通 / 1 甲板（焊缝） / 2 上层建筑（窗）/ 3 自发光（灯泡、破洞的火光）/ 4 切面（船体每片之间的隔层，平时藏在船里）
+// 背面 = 切面：薄片错开以后从切口看进去，看到的都是背面，按水平的镜面画（映着晚霞，转到对着太阳时亮）
+function envMat(col, kind = 0, spec = 0.12, lines = 1) {
+  return new THREE.ShaderMaterial({
+    uniforms: { uSun: skyUni.uSun, uGain: GAIN, uCol: { value: new THREE.Vector3(...col) }, uKind: { value: kind }, uSpec: { value: spec }, uLines: { value: lines }, uD: SH.uD, uPsi: SH.uPsi, uCutX: SH.uCutX },
+    side: THREE.DoubleSide, extensions: { derivatives: true },
+    vertexShader: `attribute float aS; uniform float uD[${NB}], uPsi[${NB}]; varying vec3 vWP, vN, vLoc; varying float vAng;
+      void main() {                                                              // 每片是硬的：绕船尾转 ψ，再沿转后的船首方向滑 D
+        vLoc = position; vAng = 0.0; int s = int(aS + 0.5); float ps = uPsi[s], D = uD[s], c = cos(ps), sn = sin(ps);
+        vec3 q = position - vec3(${PIV_X.toFixed(1)}, 0.0, 0.0);
+        vec3 p = vec3(${PIV_X.toFixed(1)} + q.x * c + q.z * sn + c * D, position.y, -q.x * sn + q.z * c - sn * D);
+        vec3 n = vec3(normal.x * c + normal.z * sn, normal.y, -normal.x * sn + normal.z * c);
+        vec4 w4 = modelMatrix * vec4(p, 1.0); vWP = w4.xyz; vN = mat3(modelMatrix) * n; gl_Position = projectionMatrix * viewMatrix * w4;
+      }`,
+    fragmentShader: SKY_GLSL + WIRE_GLSL + `
+      uniform float uGain, uKind, uSpec, uLines, uCutX; uniform vec3 uCol; varying vec3 vWP, vN, vLoc; varying float vAng;
+      void main() {
+        vec3 V = normalize(cameraPosition - vWP);
+        vec3 col;
+        if ((!gl_FrontFacing && uKind < 2.5) || uKind > 3.5) {
+          vec3 N = vec3(-sin(vAng), cos(vAng), 0.0); if (dot(N, V) < 0.0) N = -N;
+          vec3 Rf = reflect(-V, N);
+          col = vec3(0.03, 0.03, 0.035) + min(sky(normalize(vec3(Rf.x, abs(Rf.y) + 0.02, Rf.z))), vec3(1.5)) * 0.5 + vec3(1.0, 0.92, 0.8) * pow(max(dot(Rf, uSun), 0.0), 24.0) * 4.0;
+        } else {
+          vec3 N = normalize(vN);
+          vec3 base = uCol;
+          if (uKind > 0.5 && uKind < 1.5) { vec2 q = vLoc.xz; float sm = max(step(abs(mod(q.x, 10.0) - 5.0), 0.03), step(abs(mod(q.y, 2.5) - 1.25), 0.02)); base *= (0.85 + 0.3 * fbm2(q * 0.7)) * (1.0 - 0.35 * sm); }
+          if (uKind > 1.5 && uKind < 2.5) { float win = step(abs(mod(vLoc.y - 12.3, 2.8) - 1.6), 0.45) * step(abs(mod(vLoc.x + vLoc.z, 2.4) - 1.2), 0.85) * step(0.5, abs(N.x) + abs(N.z)) * step(vLoc.y, 20.4); base = mix(base, vec3(0.05, 0.05, 0.07), win * 0.9); }
+          vec3 amb = mix(vec3(0.16, 0.07, 0.08), vec3(0.34, 0.17, 0.15), N.y * 0.5 + 0.5);
+          col = base * (amb + vec3(1.0, 0.6, 0.3) * 1.7 * max(dot(N, uSun), 0.0));
+          if (uKind > 2.5) col = base;
+          vec3 Rf = reflect(-V, N);
+          col += min(sky(normalize(vec3(Rf.x, abs(Rf.y) + 0.02, Rf.z))), vec3(1.3)) * (0.04 + 0.35 * pow(1.0 - max(dot(N, V), 0.0), 4.0)) * uSpec;
+          col += pow(1.0 - max(dot(N, V), 0.0), 3.0) * vec3(1.0, 0.6, 0.3) * 0.5 * smoothstep(0.2, 0.9, dot(-V, uSun)) * (1.0 - abs(N.y));
+          col += vec3(0.85, 0.92, 1.0) * wireLine(vLoc, N, uCutX) * uLines;
+        }
+        gl_FragColor = vec4(fogMix(col, vWP, cameraPosition) * uGain, 1.0);
+      }`,
+  });
+}
+function Builder() { this.p = []; this.n = []; }
+Builder.prototype.tri = function (a, b, c, n) {
+  const u = v3.sub(b, a), w = v3.sub(c, a), cr = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+  if (cr[0] * n[0] + cr[1] * n[1] + cr[2] * n[2] < 0) [b, c] = [c, b];   // 绕序跟法线对齐，正面朝外
+  this.p.push(...a, ...b, ...c); for (let i = 0; i < 3; i++) this.n.push(...n);
+};
+Builder.prototype.quad = function (a, b, c, d, n) { this.tri(a, b, c, n); this.tri(a, c, d, n); };
+Builder.prototype.box = function (cx, cy, cz, sx, sy, sz) {
+  const x0 = cx - sx / 2, x1 = cx + sx / 2, y0 = cy - sy / 2, y1 = cy + sy / 2, z0 = cz - sz / 2, z1 = cz + sz / 2;
+  this.quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1]); this.quad([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0, 0, -1]);
+  this.quad([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [1, 0, 0]); this.quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1, 0, 0]);
+  this.quad([x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], [0, 1, 0]); this.quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0, -1, 0]);
+};
+Builder.prototype.prism = function (P, ya, yb, top = true, bot = true) {
+  const cx = P.reduce((s, q) => s + q[0], 0) / P.length, cz = P.reduce((s, q) => s + q[1], 0) / P.length;
+  for (let i = 0; i < P.length; i++) {
+    const a = P[i], b = P[(i + 1) % P.length];
+    let nx = b[1] - a[1], nz = -(b[0] - a[0]); const l = Math.hypot(nx, nz) || 1; nx /= l; nz /= l;
+    if (nx * ((a[0] + b[0]) / 2 - cx) + nz * ((a[1] + b[1]) / 2 - cz) < 0) { nx = -nx; nz = -nz; }
+    this.quad([a[0], ya, a[1]], [b[0], ya, b[1]], [b[0], yb, b[1]], [a[0], yb, a[1]], [nx, 0, nz]);
+  }
+  const tri = THREE.ShapeUtils.triangulateShape(P.map(q => new THREE.Vector2(q[0], q[1])), []);
+  for (const [i, j, k] of tri) { if (top) this.tri([P[i][0], yb, P[i][1]], [P[j][0], yb, P[j][1]], [P[k][0], yb, P[k][1]], [0, 1, 0]); if (bot) this.tri([P[i][0], ya, P[i][1]], [P[k][0], ya, P[k][1]], [P[j][0], ya, P[j][1]], [0, -1, 0]); }
+};
+// 生成几何体：band = null 时按丝的高度裁成薄片、每个顶点记下片号；给定 band 时整块算那一片（不裁）
+// cuts 给定时改按这组高度裁，返回每段一个几何体（小人用）
+Builder.prototype.geo = function (band = null) {
+  const P = [], N = [], S = [];
+  for (let i = 0; i < this.p.length; i += 9) {
+    const a = this.p.slice(i, i + 3), b = this.p.slice(i + 3, i + 6), c = this.p.slice(i + 6, i + 9), n = this.n.slice(i, i + 3);
+    const push = (q, s) => { for (let k = 1; k + 1 < q.length; k++) { P.push(...q[0], ...q[k], ...q[k + 1]); for (let m = 0; m < 3; m++) { N.push(...n); S.push(s); } } };
+    if (band !== null) { push([a, b, c], band); continue; }
+    let b0 = bandOf(Math.min(a[1], b[1], c[1]) + 1e-6), b1 = bandOf(Math.max(a[1], b[1], c[1]) - 1e-6); if (b1 < b0) b1 = b0;
+    if (b0 === b1) push([a, b, c], b0);
+    else for (let bb = b0; bb <= b1; bb++) { const q = clipY([a, b, c], bandLo(bb), bandHi(bb)); if (q.length >= 3) push(q, bb); }
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(F(P), 3)); g.setAttribute('normal', new THREE.BufferAttribute(F(N), 3)); g.setAttribute('aS', new THREE.BufferAttribute(F(S), 1)); return g;
+};
+Builder.prototype.split = function (cuts) {                                         // 按给定高度裁成几段，返回每段一个 Builder
+  const edges = [-1e9, ...cuts, 1e9], out = edges.slice(1).map(() => new Builder());
+  for (let i = 0; i < this.p.length; i += 9) {
+    const a = this.p.slice(i, i + 3), b = this.p.slice(i + 3, i + 6), c = this.p.slice(i + 6, i + 9), n = this.n.slice(i, i + 3);
+    for (let j = 0; j < out.length; j++) { const q = clipY([a, b, c], edges[j], edges[j + 1]); for (let k = 1; k + 1 < q.length; k++) { out[j].p.push(...q[0], ...q[k], ...q[k + 1]); for (let m = 0; m < 3; m++) out[j].n.push(...n); } }
+  }
+  return out;
+};
+
+// ---------- 船（船体坐标；整组按 shipMat 摆放）----------
+const HW = 15;
+const hw = x => x < -100 ? HW * (1 - 0.35 * ((-100 - x) / 10) ** 2) : x > 70 ? HW * Math.sqrt(Math.max(0, 1 - ((x - 70) / 40) ** 2)) : HW;
+const hullPoly = []; for (let x = -110; x < 70; x += 2.5) hullPoly.push([x, -hw(x)]); for (let i = 0; i <= 24; i++) { const a = -Math.PI / 2 + i / 24 * Math.PI; hullPoly.push([70 + 40 * Math.cos(a), HW * Math.sin(a)]); } for (let x = 67.5; x > -110; x -= 2.5) hullPoly.push([x, hw(x)]); for (let z = hw(-110) - 2.5; z > -hw(-110); z -= 2.5) hullPoly.push([-110, z]);
+const rect = (x0, x1, z0, z1) => [[x0, z0], [x1, z0], [x1, z1], [x0, z1]];
+const shipG = new THREE.Group(); scene.add(shipG);
+const CARRY = {}; const carrier = s => { if (!CARRY[s]) { const g = new THREE.Group(); g.matrixAutoUpdate = false; shipG.add(g); CARRY[s] = g; } return CARRY[s]; };   // 跟着第 s 片走的东西放这里
+const addMesh = (b, mat, parent = shipG, band = null) => { const m = new THREE.Mesh(b.geo(band), mat); m.renderOrder = 2; m.frustumCulled = false; parent.add(m); return m; };
+{ const b = new Builder(); b.prism(hullPoly, -8, DECK, false, true); addMesh(b, envMat([0.022, 0.02, 0.022], 0, 0.12)); }
+{ const b = new Builder(); b.prism(hullPoly, DECK - 0.01, DECK, true, false); addMesh(b, envMat([0.2, 0.25, 0.21], 1, 0.3)); }
+// 船体每片的切面：船体是空壳，错开以后要看得出是实心的一片，所以每片顶上补一层切面（平时在船里看不见）
+{ const b = new Builder(); for (let s = STUB + 1; s < 25; s++) { const y = W0 + 0.5 * s - 0.02; for (const [i, j, k] of THREE.ShapeUtils.triangulateShape(hullPoly.map(q => new THREE.Vector2(q[0], q[1])), [])) b.tri([hullPoly[i][0], y, hullPoly[i][1]], [hullPoly[j][0], y, hullPoly[j][1]], [hullPoly[k][0], y, hullPoly[k][1]], [0, 1, 0]); } addMesh(b, envMat([0.03, 0.03, 0.03], 4, 0, 0)); }
+{ const b = new Builder(); b.prism(rect(-106, -84, -13, 13), DECK, 20.5, true, false); b.prism(rect(-100, -88, -15.5, 15.5), 20.5, 22, true, false); addMesh(b, envMat([0.78, 0.76, 0.72], 2, 0.15)); }
+const MAST_CUT = W0 + 0.5 * (NW - 1);                                              // 最高那根丝：桅杆在这里以上是整的一截
+{ const b = new Builder(); b.prism(rect(-104, -97, -3.5, 3.5), 22, 26, true, false); b.box(MAST_X, (22 + MAST_CUT) / 2, 0, 0.2, MAST_CUT - 22, 0.2); addMesh(b, envMat([0.1, 0.03, 0.03])); }
+const deckB = new Builder();
+for (const sd of [-1, 1]) {
+  for (let x = -104; x <= 68; x += 1.5) { const z = sd * (hw(x) - 0.35); deckB.box(x, DECK + 0.55, z, 0.07, 1.1, 0.07); }
+  for (let x = -104; x < 68; x += 1.5) { const z = sd * (hw(x + 0.75) - 0.35); for (const hy of [0.38, 0.74, 1.08]) deckB.box(x + 0.75, DECK + hy, z, 1.5, hy > 1 ? 0.06 : 0.035, hy > 1 ? 0.06 : 0.035); }
+  for (let x = -70; x <= 60; x += 26) { deckB.box(x, DECK + 0.3, sd * 12.4, 0.45, 0.6, 0.45); deckB.box(x + 0.9, DECK + 0.3, sd * 12.4, 0.45, 0.6, 0.45); }
+}
+for (const z of [1.2, 2.6, 4.0]) deckB.box(-12, DECK + 0.75, z, 160, 0.42, 0.42);
+for (let x = -78; x <= 66; x += 6) deckB.box(x, DECK + 0.27, 2.6, 0.2, 0.54, 3.8);
+for (let x = -78; x <= 60; x += 23) { deckB.box(x, DECK + 0.7, -1.2, 2.2, 1.4, 2.2); deckB.box(x, DECK + 1.6, -1.2, 0.3, 0.6, 0.3); }
+for (const x of [-56, 6]) { deckB.box(x, DECK + 4, 9.5, 0.6, 8, 0.6); deckB.box(x + 4, DECK + 7.4, 9.5, 9, 0.35, 0.35); deckB.box(x + 8, DECK + 5, 9.5, 0.05, 4.8, 0.05); }
+for (let x = -100; x <= 60; x += 8) deckB.box(x, DECK + 0.06, -8.6, 0.6, 0.12, 0.15);
+deckB.box(LAMP_X - 1.2, DECK + 1.8, LAMP_Z, 0.12, 3.6, 0.12); deckB.box(LAMP_X - 0.6, DECK + 3.55, LAMP_Z, 1.3, 0.1, 0.1);   // 吊灯的支架：船尾一侧立柱 + 横臂
+// 救生艇的吊臂：从驾驶楼右舷伸出去；吊索最上面一截（最高那根碰到它的丝以上）留在吊臂上
+const CABLE_TOP = 20.875, CABLE_CUT = W0 + 0.5 * Math.floor((CABLE_TOP - W0) / 0.5);
+for (const x of [BOAT_XF, BOAT_XR]) { deckB.box(x, 21.0, 14.95, 0.25, 0.25, 3.9); deckB.box(x, 20.7, 13.3, 0.2, 0.6, 0.2); deckB.box(x, (CABLE_TOP + CABLE_CUT) / 2, BOAT_Z, 0.04, CABLE_TOP - CABLE_CUT, 0.04); }
+addMesh(deckB, envMat([0.13, 0.12, 0.11], 0, 0.3));
+const pillarB = new Builder(); for (const sd of [-1, 1]) pillarB.box(0, 11, sd * 77, 1.3, 28, 1.3);
+scene.add(Object.assign(new THREE.Mesh(pillarB.geo(0), envMat([0.02, 0.02, 0.02], 0, 0.05, 0)), { renderOrder: 2, frustumCulled: false }));
+
+// ---------- 桅杆上半截：最高那根丝以上是整的一截，过丝后晃了一下，从切口上滑倒、砸在驾驶台顶上 ----------
+const mastTop = new THREE.Group(); carrier(45).add(mastTop);
+{ const b = new Builder(); b.box(0, (30 - MAST_CUT) / 2, 0, 0.2, 30 - MAST_CUT, 0.2); b.box(0, 28.5 - MAST_CUT, 0, 0.12, 0.12, 5); b.box(0, 30 - MAST_CUT - 0.3, 0, 0.5, 0.08, 0.08); addMesh(b, envMat([0.1, 0.03, 0.03], 0, 0.12, 0), mastTop, 0); }
+function mastPose(tau) {
+  const cross = TAU_MAST - FD.MAST_DT, u = tau - TAU_MAST;
+  if (u < 0) { const k = tau > cross ? Math.exp(-(tau - cross) * 1.5) * sstep(cross, cross + 0.2, tau) : 0; return { rz: 0.012 * Math.sin((tau - cross) * 31) * k + 0.01 * sstep(TAU_MAST - 0.4, TAU_MAST, tau) * Math.sin(tau * 45), dx: 0, dy: 0 }; }
+  const a = Math.min(2.2 * u * u, 1.47), dy = -(MAST_CUT - 22 - 0.1) * sstep(0.3, 0.85, u) + 0.08 * Math.sin(Math.min((u - 0.85) * 18, Math.PI)) * Math.exp(-(u - 0.85) * 5) * (u > 0.85);
+  return { rz: -a, dx: 0.25 * sstep(0, 0.4, u), dy };
+}
+
+// ---------- 吊灯：吊索在 1.80 米处被切断，灯连着下面那截吊索自由落体，砸到甲板上歪倒、灯泡碎、熄灭 ----------
+const LAMP_TOP = DECK + LAMP_H + 0.28;
+const lampG = new THREE.Group(); carrier(25).add(lampG);
+const lampMat = envMat([0.14, 0.13, 0.12], 0, 0.4, 0), cableMat = envMat([0.05, 0.05, 0.05], 0, 0.12, 0);
+{ const b = new Builder(); b.box(0, LAMP_H + 0.2, 0, 0.32, 0.16, 0.32); b.box(0, LAMP_H + 0.08, 0, 0.36, 0.06, 0.36); b.box(0, LAMP_H + 0.26, 0, 0.06, 0.06, 0.06); const m = addMesh(b, lampMat, lampG, 0); m.position.y = -LAMP_H; }
+const bulbMat = envMat([2.4, 1.7, 0.9], 3, 0, 0);
+const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.11, 16, 10), bulbMat); bulb.position.set(0, 0.04, 0); bulb.renderOrder = 2; lampG.add(bulb);
+const CUT_CABLE = W0 + 0.5 * Math.ceil((LAMP_TOP - W0) / 0.5);           // 灯上方最近的一根丝
+{ const b = new Builder(); b.box(0, (LAMP_TOP + CUT_CABLE) / 2 - DECK, 0, 0.025, CUT_CABLE - LAMP_TOP, 0.025); const m = addMesh(b, cableMat, lampG, 0); m.position.y = -LAMP_H; }
+{ const b = new Builder(); b.box(LAMP_X, (CUT_CABLE + DECK + 3.5) / 2, LAMP_Z, 0.025, DECK + 3.5 - CUT_CABLE, 0.025); addMesh(b, cableMat); }   // 上面那截留在横臂上
+const LAMP_FALL = LAMP_H - 0.06;
+function lampState(tau) {
+  const e = tau - TAU_LAMP; if (e <= 0) return { dy: 0, rot: 0, on: 1 };
+  const eL = TAU_LAMP_LAND - TAU_LAMP;
+  if (e < eL) return { dy: -4.9 * e * e, rot: 0, on: 1 };
+  const u = e - eL;
+  return { dy: -LAMP_FALL + 0.06 * Math.sin(Math.min(u * 14, Math.PI)) * Math.exp(-u * 4), rot: 1.25 * (1 - Math.exp(-u * 9)), on: Math.exp(-u * 30) };
+}
+// 碎玻璃：落地那一刻溅开的亮点
+const GL = { p: [], v: [] };
+for (let i = 0; i < 140; i++) { const a = R() * Math.PI * 2, s = 0.6 + 2.4 * R(); GL.p.push(LAMP_X + (R() - 0.5) * 0.2, DECK + 0.05, LAMP_Z + (R() - 0.5) * 0.2); GL.v.push(Math.cos(a) * s, 0.8 + 2.2 * R(), Math.sin(a) * s); }
+const ggeo = new THREE.BufferGeometry(); ggeo.setAttribute('position', new THREE.BufferAttribute(F(GL.p), 3)); ggeo.setAttribute('aV', new THREE.BufferAttribute(F(GL.v), 3));
+const gUni = { uE: { value: -1 }, uShipM: { value: M4() }, uSlide: { value: 0 }, uPx: { value: pxOf(19) }, uDeck: { value: DECK }, uGain: GAIN };
+const glass = new THREE.Points(ggeo, new THREE.ShaderMaterial({
+  uniforms: gUni, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: `attribute vec3 aV; uniform float uE, uSlide, uPx, uDeck; uniform mat4 uShipM; varying float vA;
+    void main() { float d = max(uE, 0.0); vA = uE > 0.0 ? exp(-d * 1.5) : 0.0;
+      vec3 p = position + aV * d + vec3(0.0, -4.9 * d * d, 0.0); p.y = max(p.y, uDeck + 0.01); p.x += uSlide; p = (uShipM * vec4(p, 1.0)).xyz;
+      vec4 mv = viewMatrix * vec4(p, 1.0); gl_Position = projectionMatrix * mv; gl_PointSize = vA > 0.0 ? clamp(0.012 * uPx / -mv.z, 1.5, 14.0) : 0.0; }`,
+  fragmentShader: `varying float vA; uniform float uGain; void main() { vec2 c = gl_PointCoord - 0.5; float r = dot(c, c); if (r > 0.25) discard; gl_FragColor = vec4(vec3(1.0, 0.9, 0.75) * vA * uGain * (1.0 - r * 4.0), 1.0); }`,
+}));
+glass.renderOrder = 5; glass.frustumCulled = false; scene.add(glass);
+
+// ---------- 毫不知情的其他船员：甲板上一个在右舷看河，驾驶台顶上两个在看救生艇；各自过丝时按丝的高度裂成几段塌下去 ----------
+const CREWS = [];
+function smallCrew(x, y, z) {
+  const g = new THREE.Group(), b = new Builder(), hb = new Builder();
+  b.box(0, 0.45, 0, 0.18, 0.9, 0.22); b.box(0, 1.15, 0, 0.42, 0.6, 0.26); b.box(0, 1.6, 0, 0.2, 0.24, 0.22); hb.box(0, 1.76, 0, 0.3, 0.1, 0.3);
+  const cuts = []; for (let k = 0; k < NW; k++) { const h = W0 + 0.5 * k - y; if (h > 0 && h < 1.81) cuts.push(h); }
+  const bs = b.split(cuts), hs = hb.split(cuts), suit = envMat([0.12, 0.15, 0.22], 0, 0.1, 0), hat = envMat([1.2, 0.85, 0.12], 0, 0.3, 0);
+  const pieces = bs.map((bb, j) => { const pg = new THREE.Group(); g.add(pg); if (bb.p.length) addMesh(bb, suit, pg, 0); if (hs[j].p.length) addMesh(hs[j], hat, pg, 0); return { g: pg, lo: j ? cuts[j - 1] : 0 }; });
+  g.position.set(x, y, z); carrier(bandOf(y + 0.05)).add(g);
+  const c = { g, x, y, pieces, tau: (-x - XS0) / V }; CREWS.push(c); return c;
+}
+smallCrew(-80, DECK, 12.0); smallCrew(-91, 22, 11.5); smallCrew(-93.5, 22, 12.9);
+function crewPose(c, tau) {
+  for (let j = 1; j < c.pieces.length; j++) {                                   // 最下面一段站着不动；上面各段往前（+z，朝河）倒、往下塌
+    const u = Math.max(0, tau - c.tau - 0.06 - 0.03 * j), pg = c.pieces[j].g, lo = c.pieces[j].lo;
+    pg.position.set(0, -Math.min(4.9 * u * u, lo * 0.85) + lo, 0.12 + 0.3 * Math.min(u, 0.5) * (j / c.pieces.length));
+    pg.rotation.x = Math.min(3.0 * u * u + 0.4 * u, 1.45) * (0.6 + 0.4 * j / c.pieces.length);
+    pg.children.forEach(m => m.position.y = -lo);
+  }
+}
+
+// ---------- 救生艇：右舷吊臂下挂着的橙色救生艇（世界坐标里单独摆放）----------
+const boatG = new THREE.Group(); boatG.matrixAutoUpdate = false; scene.add(boatG);
+{
+  const P = [], P2 = []; for (let i = 0; i <= 20; i++) { const x = 6 * i / 20, w = 1.2 * Math.sqrt(Math.max(0, 1 - Math.pow((x - 3) / 3, 4))); P.push([x, -Math.max(w, 0.05)]); P2.push([0.3 + 5.4 * i / 20, -Math.max(w, 0.05) * 0.86]); }
+  for (let i = 20; i >= 0; i--) { const x = 6 * i / 20, w = 1.2 * Math.sqrt(Math.max(0, 1 - Math.pow((x - 3) / 3, 4))); P.push([x, Math.max(w, 0.05)]); P2.push([0.3 + 5.4 * i / 20, Math.max(w, 0.05) * 0.86]); }
+  const b1 = new Builder(); b1.prism(P, -BOAT_H, -0.75); addMesh(b1, envMat([1.1, 0.36, 0.06], 0, 0.25, 0), boatG, 0);
+  const b2 = new Builder(); b2.prism(P2, -0.75, -0.08); addMesh(b2, envMat([1.0, 0.62, 0.3], 0, 0.3, 0), boatG, 0);
+  boatG.children.forEach(m => m.position.z = 0);
+}
+const BO = new THREE.Vector3(BOAT_XR, BOAT_TOP, BOAT_Z);                       // 后吊点（船体坐标）；艇的局部原点在这里，艇头朝 +x
+const PHI_R = FD.boatPhi(TAU_BOAT_R - TAU_BOAT_F);
+function boatM(tau) {
+  if (tau < TAU_BOAT_R) return shipMat(tau).multiply(T4(BO)).multiply(M4().makeRotationZ(-FD.boatPhi(tau - TAU_BOAT_F)));
+  const M0 = shipMat(TAU_BOAT_R).multiply(T4(BO)).multiply(M4().makeRotationZ(-PHI_R));
+  const dS = TAU_SPLASH - TAU_BOAT_R, d = Math.min(tau - TAU_BOAT_R, dS), MF = T3(V * d, -4.9 * d * d, 0).multiply(M0);
+  if (tau < TAU_SPLASH) return MF;
+  const s = tau - TAU_SPLASH, cS = new THREE.Vector3(3, -0.8, 0).applyMatrix4(MF);   // 入水以后：艇身先扎下去再浮上来，慢慢放平
+  const ph = PHI_R * (1 - sstep(0.15, 1.6, s)), yc = 0.25 + (cS.y - 0.25 - 2.4 * s) * Math.exp(-2.4 * s), xc = cS.x + V * (1 - Math.exp(-s));
+  return T3(xc, yc, cS.z).multiply(M4().makeRotationZ(-ph)).multiply(T3(-3, 0.8, 0));
+}
+// 两根吊索的下段：过丝后掉下去
+const cableLow = [BOAT_XF, BOAT_XR].map((x, i) => { const b = new Builder(); b.box(0, -(CABLE_CUT - BOAT_TOP) / 2, 0, 0.04, CABLE_CUT - BOAT_TOP, 0.04); const g = new THREE.Group(); g.position.set(x, CABLE_CUT, BOAT_Z); shipG.add(g); addMesh(b, cableMat, g, 0); return { g, x, tau: i ? TAU_BOAT_R : TAU_BOAT_F }; });
+
+// ---------- 机舱：船尾过丝后，转着的曲轴被切开甩出来，从右舷撞破一个洞飞进河里，洞里冒黑烟 ----------
+const HOLE = new THREE.Vector3(-98, 3.8, HW + 0.03);
+const holeMat = envMat([0.01, 0.008, 0.008], 3, 0, 0);
+let holeMesh;
+{ const g = new THREE.CircleGeometry(1.0, 18); const p = g.attributes.position; for (let i = 1; i < p.count; i++) { const k = 0.7 + 0.5 * R(); p.setXY(i, p.getX(i) * k, p.getY(i) * k * 0.85); }
+  const m = new THREE.Mesh(g, holeMat); m.position.copy(HOLE); m.renderOrder = 3; m.visible = false; shipG.add(m); holeMesh = m; }
+const crankG = new THREE.Group(); crankG.matrixAutoUpdate = false; scene.add(crankG);
+{ const b = new Builder(); b.box(0, 0, 0, 0.32, 0.32, 4.6); for (let k = -2; k <= 2; k++) { b.box(0, 0.25 * (k % 2 ? 1 : -1), k * 0.9, 0.18, 0.6, 0.22); } addMesh(b, envMat([0.22, 0.2, 0.19], 0, 0.6, 0), crankG, 0); }
+const CK_V = new THREE.Vector3(V + 1.2, 9, 13), CK_AX = new THREE.Vector3(0.4, 0.3, 1).normalize();
+let CK_P0 = null;
+function crankM(tau) {
+  const d = tau - TAU_CRANK; if (d < 0) return null;
+  if (!CK_P0) CK_P0 = HOLE.clone().add(new THREE.Vector3(0, 0, 0.6)).applyMatrix4(shipMat(TAU_CRANK));
+  const dl = TAU_CRANK_LAND - TAU_CRANK, dd = Math.min(d, dl);
+  const p = CK_P0.clone().add(CK_V.clone().multiplyScalar(dd)).add(new THREE.Vector3(0, -4.9 * dd * dd, 0));
+  if (d > dl) { p.y -= 3 * (d - dl); p.x += 2 * (d - dl); if (d > dl + 1.2) return null; }
+  return T4(p).multiply(M4().makeRotationAxis(CK_AX, 7 * dd + 1.5 * Math.max(0, d - dl)));
+}
+
+// ---------- 丝：x = 0 平面里每根一条半米高的长条，着色器在中间画一道约 1.5 像素宽的线；另配一组 1 像素线段给远景用 ----------
+// 颜色按细圆柱的镜面反光算：当“视线与丝的夹角”正好等于“阳光与丝的夹角”时（V·a = −L·a，a 是丝的方向），太阳被反射进镜头，那一段亮起来
+const wirePos = [], wireY = [], wireIdx = [];
+for (let k = 0; k < NW; k++) { const y = W0 + 0.5 * k, b = k * 4; for (const [dy, z] of [[-0.25, -76.4], [-0.25, 76.4], [0.25, 76.4], [0.25, -76.4]]) { wirePos.push(0, y + dy, z); wireY.push(y, k); } wireIdx.push(b, b + 1, b + 2, b, b + 2, b + 3); }
+const wireGeo = new THREE.BufferGeometry();
+wireGeo.setAttribute('position', new THREE.BufferAttribute(F(wirePos), 3)); wireGeo.setAttribute('aY', new THREE.BufferAttribute(F(wireY), 2)); wireGeo.setIndex(wireIdx);
+const wires = new THREE.Mesh(wireGeo, new THREE.ShaderMaterial({
+  uniforms: { uSun: skyUni.uSun, uGain: GAIN }, transparent: true, depthWrite: false, side: THREE.DoubleSide, extensions: { derivatives: true },
+  vertexShader: `attribute vec2 aY; varying vec3 vWP; varying vec2 vY; void main() { vY = aY; vec4 w = modelMatrix * vec4(position, 1.0); vWP = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: SKY_GLSL + `uniform float uGain; varying vec3 vWP; varying vec2 vY;
+    void main() {
+      vec3 V = normalize(cameraPosition - vWP), a = vec3(0.0, 0.0, 1.0);
+      vec3 Vp = V - dot(V, a) * a; float lp = length(Vp); Vp /= max(lp, 1e-4);
+      vec3 Bn = cross(a, Vp);
+      vec3 env = vec3(0.0);
+      for (int i = -2; i <= 2; i++) { float th = float(i) * 0.5; vec3 N = cos(th) * Vp + sin(th) * Bn; env += sky(normalize(reflect(-V, N))); }
+      env /= 5.0;
+      float m = dot(V, a) + dot(uSun, a);                                     // 0 时太阳正好被反射进镜头
+      float glint = exp(-m * m / 0.00015) + 0.06 * exp(-m * m / 0.002);
+      float d = abs(vWP.y - vY.x), w = max(fwidth(vWP.y), 1e-5);
+      float width = 1.0 + 2.2 * glint;
+      float line = 1.0 - smoothstep(0.45 * w * width, 1.2 * w * width, d);
+      line = mix(line, 0.01, smoothstep(0.12, 0.3, w));
+      vec3 col = env * 0.8 + vec3(1.0, 0.86, 0.62) * glint * 5.0;
+      float al = clamp(line * (0.15 + 1.6 * glint * (1.0 - 0.9 * smoothstep(0.05, 0.3, w))), 0.0, 1.0);   // 远处整片丝挤成一面时，反光别连成一块玻璃
+      al *= 1.0 - smoothstep(80.0, 160.0, length(cameraPosition - vWP));   // 纳米丝远看本来就看不见：远景里淡掉，免得连成一面玻璃
+      if (al < 0.003) discard;
+      gl_FragColor = vec4(col * uGain, al);
+    }`,
+}));
+wires.renderOrder = 4; wires.frustumCulled = false; scene.add(wires);
+const wlPos = []; for (let k = 0; k < NW; k++) { const y = W0 + 0.5 * k; wlPos.push(0, y, -76.4, 0, y, 76.4); }
+const wlGeo = new THREE.BufferGeometry(); wlGeo.setAttribute('position', new THREE.BufferAttribute(F(wlPos), 3));
+const wlMat = new THREE.LineBasicMaterial({ color: 0xdfeeff, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+const wireLines = new THREE.LineSegments(wlGeo, wlMat); wireLines.renderOrder = 4; wireLines.frustumCulled = false; scene.add(wireLines);
+
+// ---------- 主角船员：骨架（船体坐标）+ 各段身体；切开以后每段按“切开时刻的高度”归到一层 ----------
+const bone = (parent, x, y, z) => { const o = new THREE.Object3D(); o.position.set(x, y, z); if (parent) parent.add(o); return o; };
+const B = {}; B.root = bone(null, 0, 0, 0); B.root.rotation.y = Math.PI / 2;
+B.spine = bone(B.root, 0, 0.06, 0); B.neck = bone(B.spine, 0, 0.47, 0);
+for (const [s, sx] of [['L', 1], ['R', -1]]) {
+  B['sh' + s] = bone(B.spine, sx * 0.2, 0.42, 0); B['el' + s] = bone(B['sh' + s], 0, -0.29, 0);
+  B['hip' + s] = bone(B.root, sx * 0.1, -0.03, 0); B['kn' + s] = bone(B['hip' + s], 0, -0.45, 0); B['an' + s] = bone(B['kn' + s], 0, -0.44, 0);
+}
+const AS = 0.5;
+const yawAt = tau => -0.55 * sstep(TAU_LAMP_LAND + 0.05, TAU_LAMP_LAND + 0.25, tau) * (1 - sstep(TAU_C - 0.75, TAU_C - 0.45, tau));   // 灯砸地后扭头看一眼（向右），又转回前方
+function pose(tau, yaw = yawAt(Math.min(tau, TAU_C)), pitch = 0) {
+  const ph = 2 * Math.PI * (tau - TAU_C) / GAIT + PHI_C, s = Math.sin(ph);
+  B.root.position.set(XM0 + WALK * tau, DECK + 0.98 + 0.022 * Math.cos(2 * ph), ZM);
+  B.spine.rotation.x = 0.06;
+  B.neck.rotation.set(pitch, yaw, 0, 'YXZ');
+  B.shL.rotation.x = AS * s; B.shR.rotation.x = -AS * s;
+  B.elL.rotation.x = -0.35 - 0.3 * Math.max(0, -s); B.elR.rotation.x = -0.35 - 0.3 * Math.max(0, s);
+  B.hipL.rotation.x = -0.42 * s; B.hipR.rotation.x = 0.42 * s;
+  B.knL.rotation.x = 0.08 + 0.6 * Math.max(0, Math.sin(ph + 2.4)); B.knR.rotation.x = 0.08 + 0.6 * Math.max(0, Math.sin(ph + 2.4 + Math.PI));
+  B.root.updateMatrixWorld(true);
+}
+const SKIN = [0.78, 0.55, 0.42], SUIT = [0.13, 0.17, 0.27], STRIPE = [0.9, 0.9, 0.85], DARK = [0.04, 0.04, 0.05], GLOVE = [0.75, 0.72, 0.65], HAT = [1.15, 0.78, 0.1], EYE = [0.95, 0.95, 0.92], PUPIL = [0.02, 0.02, 0.03];
+const cap = (r, l) => new THREE.CapsuleGeometry(r, l, 6, 14);
+const sph = (r, sx = 1, sy = 1, sz = 1) => new THREE.SphereGeometry(r, 22, 16).scale(sx, sy, sz);
+const PARTS = [
+  [B.root, cap(0.15, 0.14).rotateZ(Math.PI / 2), [0, 0, 0], SUIT, 'body'],
+  [B.spine, cap(0.175, 0.3).scale(1, 1, 0.7), [0, 0.24, 0], SUIT, 'body'],
+  [B.spine, new THREE.CylinderGeometry(0.18, 0.18, 0.045, 24).scale(1, 1, 0.72), [0, 0.13, 0], STRIPE, 'body'],
+  [B.neck, cap(0.055, 0.06), [0, 0.02, 0], SKIN, 'body', 1],
+  [B.neck, sph(0.105, 0.92, 1.1, 1.0), [0, 0.14, 0.01], SKIN, 'body', 1],
+  [B.neck, sph(0.022), [0, 0.13, 0.112], SKIN, 'body', 1],
+  [B.neck, sph(0.022, 1, 1, 0.6), [0.038, 0.165, 0.092], EYE, 'body', 1], [B.neck, sph(0.022, 1, 1, 0.6), [-0.038, 0.165, 0.092], EYE, 'body', 1],
+  [B.neck, sph(0.011), [0.038, 0.165, 0.106], PUPIL, 'body', 1], [B.neck, sph(0.011), [-0.038, 0.165, 0.106], PUPIL, 'body', 1],
+  [B.neck, new THREE.SphereGeometry(0.155, 24, 12, 0, Math.PI * 2, 0, Math.PI / 2).scale(1, 1.0, 1.08), [0, 0.2, 0], HAT, 'body', 1],
+  [B.neck, new THREE.CylinderGeometry(0.18, 0.18, 0.016, 24).scale(1, 1, 1.12), [0, 0.2, 0.03], HAT, 'body', 1],
+];
+for (const s of ['L', 'R']) {
+  PARTS.push([B['sh' + s], cap(0.06, 0.2), [0, -0.145, 0], SUIT, 'arm' + s]);
+  PARTS.push([B['el' + s], cap(0.05, 0.18), [0, -0.13, 0], SUIT, 'arm' + s]);
+  PARTS.push([B['el' + s], sph(0.058, 0.85, 1.35, 1.0), [0, -0.3, 0], GLOVE, 'arm' + s]);
+  PARTS.push([B['hip' + s], cap(0.08, 0.3), [0, -0.225, 0], SUIT, 'leg' + s]);
+  PARTS.push([B['kn' + s], cap(0.064, 0.32), [0, -0.21, 0], SUIT, 'leg' + s]);
+  PARTS.push([B['kn' + s], new THREE.CylinderGeometry(0.068, 0.068, 0.04, 16), [0, -0.3, 0], STRIPE, 'leg' + s]);
+  PARTS.push([B['an' + s], new THREE.BoxGeometry(0.12, 0.1, 0.28), [0, -0.01, 0.06], DARK, 'leg' + s]);
+}
+const partM = pt => new THREE.Matrix4().multiplyMatrices(pt[0].matrixWorld, new THREE.Matrix4().makeTranslation(...pt[2]));
+pose(TAU_C); const MC = PARTS.map(partM);
+const YAW_C = yawAt(TAU_C);
+const centerAt = (tau, i) => { pose(tau); return new THREE.Vector3().setFromMatrixPosition(partM(PARTS[i])); };
+const velOf = i => centerAt(TAU_C + 0.005, i).sub(centerAt(TAU_C - 0.005, i)).multiplyScalar(100);
+const K0 = Math.ceil((DECK - W0) / 0.5), SLAB = [-1e9, ...[0, 1, 2, 3].map(j => W0 + 0.5 * (K0 + j)), 1e9];
+pose(TAU_C);
+const ankY = s => new THREE.Vector3().setFromMatrixPosition(B['an' + s].matrixWorld).y;
+const STANCE = ankY('L') < ankY('R') ? 'L' : 'R', SWING = STANCE === 'L' ? 'R' : 'L';
+const hipC = new THREE.Vector3().setFromMatrixPosition(B.root.matrixWorld);
+const neckC = new THREE.Vector3().setFromMatrixPosition(B.neck.matrixWorld);
+const NECK_C = B.neck.matrixWorld.clone();
+const iFore = s => PARTS.findIndex(p => p[4] === 'arm' + s && p[0] === B['el' + s]);
+const FWD = velOf(iFore('L')).x > velOf(iFore('R')).x ? 'L' : 'R';
+const ARM = {};
+for (const s of ['L', 'R']) {
+  const kick = s === FWD ? new THREE.Vector3(0.5, 0.5, s === 'L' ? -0.05 : 0.05) : new THREE.Vector3(-0.4, 0.5, s === 'L' ? -0.3 : 0.3);
+  ARM[s] = { c: centerAt(TAU_C, iFore(s)), v: velOf(iFore(s)).multiplyScalar(1.3).add(kick), axis: s === FWD ? new THREE.Vector3(0.25, 0.3, 1).normalize() : new THREE.Vector3(R() - 0.5, R() - 0.5, R() - 0.5).normalize(), w: s === FWD ? -3 : 5 };
+}
+const iShinSw = PARTS.findIndex(p => p[4] === 'leg' + SWING && p[0] === B['kn' + SWING]);
+const SWL = { c: centerAt(TAU_C, iShinSw), v: velOf(iShinSw) };
+pose(TAU_C);
+function headRel(e) {
+  const yaw = lerp(YAW_C, 0, sstep(0, E_LOOK0, e)), pitch = 0.6 * sstep(E_LOOK0, E_LOOK1, e);
+  pose(TAU_C, yaw, pitch); const Mn = B.neck.matrixWorld.clone(); pose(TAU_C);
+  return Mn.multiply(NECK_C.clone().invert());
+}
+const PIV = new THREE.Vector3(hipC.x + 0.12, SLAB[2], hipC.z);
+function gMid(e) {
+  const u = Math.max(0, e - E_FALL), th = Math.min(TH_ACC * u * u, TH_MAX), k = th / TH_MAX;
+  const d = new THREE.Vector3(0.35 * u + 0.25 * k, -0.62 * Math.pow(k, 1.6), 0);
+  return T4(PIV.clone().add(d)).multiply(M4().makeRotationZ(-th)).multiply(T4(PIV.clone().negate()));
+}
+function gTop(e, head) {
+  const u = Math.max(0, e - E_FALL - 0.12);
+  const m = T4(new THREE.Vector3(0.45 * u * u + 0.12 * u, 0, 0)).multiply(gMid(e));
+  return head ? m.multiply(headRel(e)) : m;
+}
+const E_CAP = E_LOOK1 - 0.03;
+function gCap(e) {
+  if (e < E_CAP) return gTop(e, true);
+  const u = e - E_CAP, base = gTop(E_CAP, true);
+  const c = new THREE.Vector3(neckC.x, SLAB[4] + 0.02, neckC.z).applyMatrix4(base);
+  const y = Math.max(c.y - 4.9 * u * u, DECK + 0.03) - c.y;
+  return T4(new THREE.Vector3(0.9 * u, y + 0.3 * u, 0.15 * u)).multiply(T4(c)).multiply(M4().makeRotationZ(-3 * u)).multiply(T4(c.clone().negate())).multiply(base);
+}
+const landE = (y0, vy, floor) => { const disc = vy * vy + 4 * 4.9 * (y0 - floor); return (vy + Math.sqrt(Math.max(disc, 0))) / 9.8; };
+function gArm(s, e) {
+  const A = ARM[s], el = landE(A.c.y, A.v.y, DECK + 0.07), ee = Math.min(e, el);
+  const p = A.c.clone().add(A.v.clone().multiplyScalar(ee)).add(new THREE.Vector3(0, -4.9 * ee * ee, 0));
+  if (e > el) p.x += A.v.x * 0.2 * (1 - Math.exp(-(e - el) * 6));
+  return T4(p).multiply(M4().makeRotationAxis(A.axis, A.w * ee)).multiply(T4(A.c.clone().negate()));
+}
+function gSwing(e) {
+  const th = Math.min(2.4 * e * e + 0.8 * e, 1.5), foot = new THREE.Vector3(SWL.c.x, SLAB[1], SWL.c.z), d = new THREE.Vector3(SWL.v.x * 0.4 * Math.min(e, 0.4), -0.3 * Math.min(1, th / 1.5), 0);
+  return T4(foot.clone().add(d)).multiply(M4().makeRotationZ(-th)).multiply(T4(foot.clone().negate()));
+}
+function gDrop(e) { const y = Math.max(-4.9 * e * e, -0.25); return T4(new THREE.Vector3(SWL.v.x * 0.3 * Math.min(e, 0.25), y, 0)); }
+function groupOf(kind, slab, head) {
+  if (slab === 5) return e => gCap(e);
+  if (slab === 4) return e => gTop(e, head);
+  if (kind.startsWith('arm')) return e => gArm(kind[3], e);
+  if (slab === 3) return gMid;
+  if (kind === 'leg' + SWING) return slab === 2 ? gSwing : gDrop;
+  return () => M4();
+}
+const PERSON_VS = `
+  uniform mat4 uM, uMp, uMc; uniform float uPost, uDeck;
+  varying vec3 vWP, vN; varying float vYc;
+  void main() {
+    vec4 lp = vec4(position, 1.0);
+    vYc = (uMc * lp).y;
+    mat4 M = uPost > 0.5 ? uMp : uM;
+    vec4 w = M * lp; if (uPost > 0.5) w.y = max(w.y, uDeck + 0.015);
+    vWP = w.xyz; vN = mat3(M) * normal;
+    gl_Position = projectionMatrix * viewMatrix * w;
+  }`;
+const CUTS = SLAB.slice(1, -1).map(v => v.toFixed(3));
+const PERSON_FS = SKY_GLSL + `
+  uniform float uGain, uLo, uHi, uPost, uLine; uniform vec3 uCol, uCutN;
+  varying vec3 vWP, vN; varying float vYc;
+  void main() {
+    if (vYc < uLo || vYc > uHi) discard;
+    vec3 V = normalize(cameraPosition - vWP);
+    vec3 col;
+    if (!gl_FrontFacing) {
+      vec3 N = normalize(uCutN); if (dot(N, V) < 0.0) N = -N;
+      vec3 Rf = reflect(-V, N);
+      col = vec3(0.03, 0.03, 0.035) + min(sky(normalize(vec3(Rf.x, abs(Rf.y) + 0.02, Rf.z))), vec3(1.5)) * 0.45 + vec3(1.0, 0.92, 0.8) * pow(max(dot(Rf, uSun), 0.0), 24.0) * 5.0;
+    } else {
+      vec3 N = normalize(vN);
+      vec3 amb = mix(vec3(0.13, 0.08, 0.09), vec3(0.3, 0.18, 0.16), N.y * 0.5 + 0.5);
+      col = uCol * (amb + vec3(1.0, 0.62, 0.32) * 1.9 * max(dot(N, uSun), 0.0) + vec3(0.62, 0.5, 0.48) * pow(max(dot(N, V), 0.0), 1.5));
+      col += pow(1.0 - max(dot(N, V), 0.0), 2.5) * vec3(1.0, 0.62, 0.3) * 1.4 * smoothstep(0.0, 0.8, dot(-V, uSun) + 0.3);
+      float yy = uPost > 0.5 ? vYc : vWP.y, on = uPost > 0.5 ? 1.0 : step(0.0, vWP.x);
+      float d = 1e3; ${CUTS.map(c => `d = min(d, abs(yy - ${c}));`).join(' ')}
+      float w = max(fwidth(yy), 1e-4);
+      col += vec3(0.85, 0.93, 1.0) * max(1.0 - d / (w * 1.5), 0.0) * uLine * on;
+    }
+    gl_FragColor = vec4(fogMix(col, vWP, cameraPosition) * uGain, 1.0);
+  }`;
+const PIECES = [];
+PARTS.forEach((pt, i) => {
+  for (let sl = 0; sl < SLAB.length; sl++) {
+    const lo = sl === 0 ? -1e9 : SLAB[sl - 1], hi = sl === 0 ? 1e9 : SLAB[sl];
+    const u = { uSun: skyUni.uSun, uGain: GAIN, uM: { value: M4() }, uMp: { value: M4() }, uMc: { value: MC[i] }, uPost: { value: 0 }, uDeck: { value: DECK }, uLo: { value: lo }, uHi: { value: hi }, uLine: { value: 0 }, uCol: { value: new THREE.Vector3(...pt[3]) }, uCutN: { value: new THREE.Vector3(0, 1, 0) } };
+    const m = new THREE.Mesh(pt[1], new THREE.ShaderMaterial({ uniforms: u, vertexShader: PERSON_VS, fragmentShader: PERSON_FS, side: THREE.DoubleSide, extensions: { derivatives: true } }));
+    m.frustumCulled = false; m.renderOrder = 3; scene.add(m);
+    PIECES.push({ m, u, i, sl, g: sl === 0 ? null : groupOf(pt[4], sl, !!pt[5]) });
+  }
+});
+
+// ---------- 黑血 ----------
+const BL = { p: [], v: [], b: [] };
+const addBlood = (n, eb0, eb1, src, vel, sz = 1) => { for (let i = 0; i < n; i++) { const eb = lerp(eb0, eb1, R() ** 1.4), p = src(eb), v = vel(eb); BL.p.push(p.x, p.y, p.z); BL.v.push(v.x + (R() - 0.5) * 0.7, v.y + (R() - 0.3) * 0.8, v.z + (R() - 0.5) * 0.7); BL.b.push(eb, (0.01 + 0.024 * R() ** 2) * sz); } };
+for (const s of ['L', 'R']) {
+  const cut = new THREE.Vector3().setFromMatrixPosition(B['sh' + s].matrixWorld); cut.y = SLAB[3];
+  const at = eb => cut.clone().applyMatrix4(gArm(s, eb)), vv = eb => at(eb + 0.01).sub(at(eb)).multiplyScalar(70);
+  addBlood(s === FWD ? 260 : 80, 0.0, 0.7, at, vv, s === FWD ? 1.2 : 1);
+  addBlood(70, 0.02, 0.5, eb => cut.clone().applyMatrix4(gTop(eb)), () => new THREE.Vector3(0.6, 0.2, 0));
+}
+{ const c = new THREE.Vector3(hipC.x, SLAB[3], hipC.z); addBlood(140, E_FALL, 0.9, eb => c.clone().applyMatrix4(gMid(eb)), () => new THREE.Vector3(1.0, 0.5, 0)); }
+{ const c = new THREE.Vector3(hipC.x, SLAB[2], hipC.z); addBlood(100, 0.05, 0.8, () => c.clone(), () => new THREE.Vector3(0.4, 0.7, 0)); }
+const bgeo = new THREE.BufferGeometry();
+bgeo.setAttribute('position', new THREE.BufferAttribute(F(BL.p), 3)); bgeo.setAttribute('aV', new THREE.BufferAttribute(F(BL.v), 3)); bgeo.setAttribute('aB', new THREE.BufferAttribute(F(BL.b), 2));
+const bUni = { uE: { value: 0 }, uShipM: gUni.uShipM, uSlide: gUni.uSlide, uPx: { value: pxOf(19) }, uDeck: { value: DECK }, uGain: GAIN };
+const blood = new THREE.Points(bgeo, new THREE.ShaderMaterial({
+  uniforms: bUni, transparent: true, depthWrite: false,
+  vertexShader: `attribute vec3 aV; attribute vec2 aB; uniform float uE, uSlide, uPx, uDeck; uniform mat4 uShipM; varying float vA;
+    void main() { float d = uE - aB.x; vA = d > 0.0 ? 0.95 : 0.0; d = max(d, 0.0);
+      vec3 p = position + aV * d + vec3(0.0, -4.9 * d * d, 0.0); p.y = max(p.y, uDeck + 0.01); p.x += uSlide; p = (uShipM * vec4(p, 1.0)).xyz;
+      vec4 mv = viewMatrix * vec4(p, 1.0); gl_Position = projectionMatrix * mv; gl_PointSize = vA > 0.0 ? clamp(aB.y * uPx / -mv.z, 1.5, 12.0) * smoothstep(0.6, 1.6, -mv.z) : 0.0; }`,
+  fragmentShader: `varying float vA; void main() { vec2 c = gl_PointCoord - 0.5; if (dot(c, c) > 0.25) discard; gl_FragColor = vec4(vec3(0.012, 0.01, 0.01), vA); }`,
+}));
+blood.renderOrder = 5; blood.frustumCulled = false; scene.add(blood);
+const drop = new THREE.Object3D();                                                  // 预览播放器“G 对准主角”用
+
+// ---------- 粒子：水花、尘土、烟、土块、火星（剧情时间里按初速度 + 阻力 + 重力走）----------
+// kind：0 水花 / 1 尘土 / 2 黑烟 / 3 土块碎片 / 4 火星（加亮）
+const PT = [[], []];                                                             // [普通混合, 加亮]
+function emit(kind, n, at, pos, vel, life, size) { const L = PT[kind === 4 ? 1 : 0]; for (let i = 0; i < n; i++) { const p = pos(i), v = vel(i); L.push([p.x, p.y, p.z, v.x, v.y, v.z, at, typeof life === 'function' ? life(i) : life * (0.6 + 0.8 * R()), size * (0.5 + R()), kind]); } }
+const rv = (sx, sy, sz) => new THREE.Vector3((R() - 0.5) * 2 * sx, (R() - 0.5) * 2 * sy, (R() - 0.5) * 2 * sz);
+const wp = (tau, x, y, z) => new THREE.Vector3(x, y, z).applyMatrix4(shipMat(tau));
+// 救生艇入水
+{ const c = new THREE.Vector3(6, -BOAT_H / 2, 0).applyMatrix4(boatM(TAU_SPLASH)); c.y = 0;
+  emit(0, 260, TAU_SPLASH, () => c.clone().add(rv(1.5, 0, 1.2)), () => { const a = R() * Math.PI * 2, s = 1 + 4 * R(); return new THREE.Vector3(Math.cos(a) * s + 1, 5 + 9 * R(), Math.sin(a) * s); }, 2.0, 0.35);
+  emit(0, 40, TAU_SPLASH + 0.1, () => c.clone().add(rv(2, 0.5, 2)), () => rv(1.5, 0, 1.5).add(new THREE.Vector3(0, 2.5, 0)), 2.6, 1.6); }
+// 桅杆砸在顶上：几点火星
+{ const p = wp(TAU_MAST_LAND, MAST_X + 3.5, 22.2, 0); emit(4, 40, TAU_MAST_LAND, () => p.clone().add(rv(1.5, 0, 0.3)), () => rv(3, 0, 3).add(new THREE.Vector3(0, 2 + 3 * R(), 0)), 0.6, 0.06); }
+// 曲轴撞出来：火星、碎铁，洞里一直冒黑烟（随船走），烟囱也冒黑烟；曲轴入水溅起水花
+{ const p = wp(TAU_CRANK, HOLE.x, HOLE.y, HOLE.z + 0.2);
+  emit(4, 220, TAU_CRANK, () => p.clone().add(rv(0.4, 0.4, 0.1)), () => rv(4, 4, 2).add(new THREE.Vector3(V, 3, 9 + 6 * R())), 0.9, 0.08);
+  emit(3, 60, TAU_CRANK, () => p.clone().add(rv(0.4, 0.4, 0.1)), () => rv(3, 3, 2).add(new THREE.Vector3(V, 4, 8)), 3.0, 0.12);
+  emit(2, 30, TAU_CRANK, () => p.clone().add(rv(0.5, 0.5, 0.2)), () => rv(1, 1, 0.5).add(new THREE.Vector3(V * 0.5, 1.5, 4)), 4, 2.5);
+  for (let k = 0; k < 180; k++) { const tau = TAU_CRANK + 0.1 + k * 0.06; if (tau > TAU_CRASH) break; emit(2, 1, tau, () => wp(tau, HOLE.x + (R() - 0.5), HOLE.y + (R() - 0.5), HOLE.z + 0.6), () => new THREE.Vector3(0.6 * R(), 1.6 + R(), 1.2 + R()), 4, 1.4 + 1.0 * Math.min(1, k / 20)); }
+  for (let k = 0; k < 120; k++) { const tau = TAU_CRANK + 0.3 + k * 0.08; if (tau > TAU_CRANK + 3) break; emit(2, 1, tau, () => wp(tau, -100.5 + (R() - 0.5) * 3, 26.2, (R() - 0.5) * 3), () => new THREE.Vector3(R() - 0.3, 2.5 + R(), 0.8 * R()), 4.5, 2.2); }
+  const q = crankM(TAU_CRANK_LAND); const c = new THREE.Vector3().setFromMatrixPosition(q); c.y = 0;
+  emit(0, 160, TAU_CRANK_LAND, () => c.clone().add(rv(1, 0, 1)), () => { const a = R() * Math.PI * 2, s = 1 + 3 * R(); return new THREE.Vector3(Math.cos(a) * s + 2, 4 + 8 * R(), Math.sin(a) * s + 3); }, 1.8, 0.3); }
+// 撞岸：船首犁进土坎，土浪往前、往两边翻，水花沿船舷溅起
+{ const tc = TAU_CRASH;
+  emit(1, 420, tc, i => wp(tc, 82 + 30 * R(), 1 + 4 * R(), (R() - 0.5) * 2 * hw(82 + 30 * R()) * 0.9), () => { const f = new THREE.Vector3(1, 0, 0).applyMatrix4(M4().makeRotationY(FD.shipPose(tc)[2])); return f.multiplyScalar(4 + 7 * R()).add(rv(5, 0, 5)).add(new THREE.Vector3(0, 2 + 6 * R(), 0)); }, 4.5, 3.2);
+  emit(3, 300, tc, i => wp(tc, 95 + 16 * R(), 1.5 + 3 * R(), (R() - 0.5) * 22), () => { const f = new THREE.Vector3(1, 0, 0).applyMatrix4(M4().makeRotationY(FD.shipPose(tc)[2])); return f.multiplyScalar(5 + 8 * R()).add(rv(4, 0, 4)).add(new THREE.Vector3(0, 4 + 8 * R(), 0)); }, 2.5, 0.35);
+  emit(0, 360, tc, () => { const x = 20 + 60 * R(), sd = R() < 0.5 ? -1 : 1; return wp(tc, x, 0.2, sd * (hw(x) + 0.5)); }, () => rv(2, 0, 2).add(new THREE.Vector3(0, 4 + 7 * R(), 0)), 1.8, 0.4); }
+// 薄片滑开：贴着土坎上方的几片，船首在地上一路擦出尘土
+function mkPoints(L, additive) {
+  const n = L.length, P = new Float32Array(n * 3), Vv = new Float32Array(n * 3), A = new Float32Array(n * 4);
+  L.forEach((q, i) => { P.set(q.slice(0, 3), i * 3); Vv.set(q.slice(3, 6), i * 3); A.set(q.slice(6, 10), i * 4); });
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(P, 3)); g.setAttribute('aV', new THREE.BufferAttribute(Vv, 3)); g.setAttribute('aA', new THREE.BufferAttribute(A, 4));
+  const u = { uTau: { value: 0 }, uPx: { value: pxOf(40) }, uGain: GAIN, uSun: skyUni.uSun };
+  const m = new THREE.Points(g, new THREE.ShaderMaterial({
+    uniforms: u, transparent: true, depthWrite: false, blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+    vertexShader: `attribute vec3 aV; attribute vec4 aA; uniform float uTau, uPx; varying float vA, vK, vF;
+      void main() {
+        float d = uTau - aA.x, life = aA.y, k = aA.w; vK = k; vF = clamp(d / life, 0.0, 1.0);
+        float drag = k < 0.5 ? 0.4 : k < 1.5 ? 1.3 : k < 2.5 ? 0.5 : k < 3.5 ? 0.15 : 0.6;
+        float gr = k < 0.5 ? -9.8 : k < 1.5 ? 0.3 : k < 2.5 ? 0.9 : -9.8;
+        float dd = max(d, 0.0);
+        vec3 p = position + aV * (1.0 - exp(-drag * dd)) / drag;
+        if (k < 0.5 || k > 2.5) p.y += 0.5 * gr * dd * dd; else p.y += gr * dd;
+        if (k > 2.5) p.y = max(p.y, 0.05);
+        float sz = aA.z * (k < 0.5 ? 1.0 + 0.6 * vF : k < 2.5 ? 1.0 + 3.0 * vF : 1.0);
+        vA = (d < 0.0 || d > life) ? 0.0 : k < 0.5 ? (1.0 - vF) * step(-0.3, p.y) : k < 1.5 ? smoothstep(0.0, 0.08, vF) * pow(1.0 - vF, 1.5) * 0.6 : k < 2.5 ? smoothstep(0.0, 0.1, vF) * (1.0 - vF) * 0.7 : k < 3.5 ? 1.0 - smoothstep(0.8, 1.0, vF) : 1.0 - vF;
+        vec4 mv = viewMatrix * vec4(p, 1.0); gl_Position = projectionMatrix * mv;
+        gl_PointSize = vA > 0.0 ? clamp(sz * uPx / -mv.z, 1.2, 420.0) : 0.0;
+      }`,
+    fragmentShader: `uniform float uGain; varying float vA, vK, vF;
+      void main() {
+        vec2 c = gl_PointCoord - 0.5; float r2 = dot(c, c) * 4.0; if (r2 > 1.0) discard;
+        float k = vK; vec3 col; float a;
+        if (k < 0.5) { col = vec3(1.0, 0.84, 0.72); a = vA * (1.0 - r2 * 0.6); }
+        else if (k < 1.5) { col = mix(vec3(0.5, 0.35, 0.24), vec3(0.32, 0.22, 0.16), vF); a = vA * exp(-r2 * 2.5); }
+        else if (k < 2.5) { col = mix(vec3(0.09, 0.075, 0.075), vec3(0.3, 0.2, 0.18), vF); a = vA * 0.6 * exp(-r2 * 2.5); }
+        else if (k < 3.5) { col = vec3(0.12, 0.08, 0.05); a = vA; }
+        else { col = vec3(1.6, 0.85, 0.35) * (1.0 - vF * 0.6); a = vA * (1.0 - r2); }
+        gl_FragColor = vec4(col * uGain, a);
+      }`,
+  }));
+  m.renderOrder = 6; m.frustumCulled = false; scene.add(m); return u;
+}
+const PU = [mkPoints(PT[0], false), mkPoints(PT[1], true)];
+
+// ---------- 运镜 ----------
+// 前 8 秒同 v4：A 斜侧近景 → B 他的正侧面慢动作 → 升起拉开（到 C_END 停住）
+// 之后按关键帧走（世界坐标；撞岸以后的关键帧按船停下的位置写在船体坐标里），关键帧之间用三次埃尔米特曲线连起来
+const manW = tau => XS0 + XM0 + (V + WALK) * Math.min(tau, TAU_C) + V * Math.max(0, tau - TAU_C);
+function camA(t) { return { p: [6.0 - 0.6 * t, DECK + 1.6, ZM + 7.5 - 0.3 * t], l: [-4.0 + 0.9 * t, DECK + 1.2, ZM - 1.5], fov: 30 }; }
+function camB(t) {
+  const tau = simT(t), e = tau - TAU_C, fall = sstep(E_FALL, E_FALL + 0.6, e), mx = manW(tau) + 0.35 * fall + 0.4 * sstep(0, 0.3, e);
+  return { p: [mx + 0.15, DECK + lerp(1.2, 0.95, fall), ZM + lerp(4.0, 4.6, fall)], l: [mx + 0.15, DECK + lerp(1.05, 0.6, fall), ZM], fov: 30 };
+}
+const T_RISE_END = 8.2;
+const C_END = { p: [62, 34, 128], l: [-8, 9, -4], fov: 40 };
+const FIN = shipMat(TAU_CRASH + 10);                                                // 船停下的位置
+const Lw = (x, y, z) => new THREE.Vector3(x, y, z).applyMatrix4(FIN).toArray();
+const KEYS = [
+  [T_RISE_END, C_END.p, C_END.l, 40],
+  [10.2, [34, 30, 66], [-8, 17, 4], 40],                       // 驾驶楼开过来，甲板上看河的船员先过丝
+  [12.6, [29, 25, 50], [-4, 15.5, 8], 40],                     // 救生艇船头一沉，吊着荡
+  [15.0, [33, 26, 50], [1, 16.5, 6], 40],                      // 艇掉进河里，顶上的人塌下，桅杆滑倒
+  [16.8, [46, 22, 60], [9, 12, 10], 40],
+  [18.5, [44, 12, 54], [13, 5, 15], 40],                       // 船尾出丝阵，曲轴撞破右舷飞出来
+  [19.7, [40, 20, 70], [20, 6, 20], 40],
+];
+const T_CUT2 = 19.7, T_CUT3 = 1e9;
+const KEYS2 = [                                                // 切到前面拐弯处的河面上（右舷前方）：船冒着黑烟直直漂过来，船首左舷擦进左岸；各片往前、往岸那边散开
+  [T_CUT2, Lw(215, 16, 78), Lw(40, 8, -10), 42],
+  [21.3, Lw(185, 15, 66), Lw(60, 8, -14), 42],
+  [24.2, Lw(172, 18, 62), Lw(55, 7, -22), 42],
+  [26.4, Lw(175, 52, 110), Lw(30, 4, -25), 44],                 // 升起拉远：整船上半截散成扇形
+  [DUR, Lw(170, 72, 140), Lw(15, 2, -25), 46],
+];
+const KEYS3 = KEYS2;
+const tans = KS => KS.map((k, i) => {
+  if (i === 0 || i === KS.length - 1) return { p: [0, 0, 0], l: [0, 0, 0], f: 0 };
+  const a = KS[i - 1], b = KS[i + 1], dt = b[0] - a[0];
+  return { p: b[1].map((v, j) => (v - a[1][j]) / dt), l: b[2].map((v, j) => (v - a[2][j]) / dt), f: (b[3] - a[3]) / dt };
+});
+const KT = new Map([KEYS, KEYS2].map(K => [K, tans(K)]));
+function herm(KEYS, i, t) {
+  const kTan = KT.get(KEYS), a = KEYS[i], b = KEYS[i + 1], h = b[0] - a[0], s = clamp((t - a[0]) / h, 0, 1);
+  const h00 = 2 * s ** 3 - 3 * s ** 2 + 1, h10 = s ** 3 - 2 * s ** 2 + s, h01 = -2 * s ** 3 + 3 * s ** 2, h11 = s ** 3 - s ** 2;
+  const f = (pa, pb, ma, mb) => pa.map((v, j) => h00 * v + h10 * h * ma[j] + h01 * pb[j] + h11 * h * mb[j]);
+  return { p: f(a[1], b[1], kTan[i].p, kTan[i + 1].p), l: f(a[2], b[2], kTan[i].l, kTan[i + 1].l), fov: h00 * a[3] + h10 * h * kTan[i].f + h01 * b[3] + h11 * h * kTan[i + 1].f };
+}
+function camAt(t) {
+  if (t < T_HIT) {
+    const a = camA(Math.min(t, 2.4)), b = camB(Math.max(t, 1.3)), k = sstep(1.3, 2.35, t);
+    return { p: v3.lerp(a.p, b.p, k), l: v3.lerp(a.l, b.l, k), fov: lerp(a.fov, b.fov, k) };
+  }
+  if (t < T_RISE_END) {
+    const c0 = camB(T_HIT), u = clamp((t - T_HIT) / (T_RISE_END - T_HIT), 0, 1), k = u * u * (3 - 2 * u);
+    return { p: v3.lerp(c0.p, C_END.p, k), l: v3.lerp(c0.l, C_END.l, sstep(0.0, 0.8, u)), fov: lerp(c0.fov, C_END.fov, k) };
+  }
+  const KS = t < T_CUT2 ? KEYS : t < T_CUT3 ? KEYS2 : KEYS3;
+  let i = 0; while (i < KS.length - 2 && t > KS[i + 1][0]) i++;
+  return herm(KS, i, t);
+}
+const T_CRASH = FD.tOfTau(TAU_CRASH);
+function shake(t) { let e = 0; for (const [t0, a, f] of [[T_LAND, 0.012, 7], [FD.tOfTau(TAU_LAMP_LAND), 0.004, 7], [FD.tOfTau(TAU_MAST_LAND), 0.03, 6], [FD.tOfTau(TAU_CRANK), 0.08, 5], [T_CRASH, 0.7, 2.5]]) if (t > t0) e += a * Math.exp(-(t - t0) * f); return [e * Math.sin(t * 53), e * Math.sin(t * 47 + 2), e * Math.sin(t * 61 + 4)]; }
+const SHOTS = [[0], [0], [-1]];   // 预览播放器用（与前几版一致）
+
+// ---------- 2D 合成层 ----------
+const out = document.getElementById('out'), ctx = out.getContext('2d');
+const mk = (w, h) => { const c = Object.assign(document.createElement('canvas'), { width: w, height: h }); return [c, c.getContext('2d')]; };
+const [g1, g1x] = mk(480, 270), [g2, g2x] = mk(240, 135), [hud, hx] = mk(W, H);
+const grains = [0, 1, 2, 3].map(k => { const [c, x] = mk(480, 270), im = x.createImageData(480, 270), r = rng(99 + k); for (let i = 0; i < im.data.length; i += 4) { const v = r() * 255; im.data[i] = im.data[i + 1] = im.data[i + 2] = v; im.data[i + 3] = 255; } x.putImageData(im, 0, 0); return c; });
+const SANS = '"PingFang SC", "Hiragino Sans GB", sans-serif';
+function text(c, x, y, s, font, color, alpha, align = 'left', spacing = '0px') { if (alpha <= 0.001) return; c.globalAlpha = alpha; c.font = font; c.fillStyle = color; c.textAlign = align; c.letterSpacing = spacing; c.fillText(s, x, y); c.letterSpacing = '0px'; }
+const T_DARK = FD.T_TITLE - 0.6;
+function drawHud(t) {
+  hx.clearRect(0, 0, W, H);
+  hx.shadowColor = 'rgba(0,0,0,0.85)'; hx.shadowBlur = 18;
+  const a1 = sstep(T_HIT + 0.2, T_HIT + 0.5, t) * (1 - sstep(FD.T_TXT2 - 0.35, FD.T_TXT2 - 0.05, t));
+  text(hx, W / 2, 150, '50 根纳米丝 · 间距半米', `600 56px ${SANS}`, '#ffffff', a1, 'center', '4px');
+  text(hx, W / 2, 150, '整艘船都已经被切开了', `600 54px ${SANS}`, '#ffffff', sstep(FD.T_TXT2, FD.T_TXT2 + 0.3, t) * (1 - sstep(9.0, 9.4, t)), 'center', '3px');
+  text(hx, W / 2, 150, '每一片只有半米厚', `600 54px ${SANS}`, '#ffffff', sstep(FD.T_TXT3, FD.T_TXT3 + 0.3, t) * (1 - sstep(FD.T_TXT3 + 2.4, FD.T_TXT3 + 2.8, t)), 'center', '3px');
+  const at = sstep(FD.T_TITLE, FD.T_TITLE + 0.6, t);
+  text(hx, W / 2, H / 2 + 20, '三体 · 古筝行动', `600 104px ${SANS}`, '#ffffff', at, 'center', '14px');
+  text(hx, W / 2, H / 2 + 100, '审判日号 · 巴拿马运河', `400 34px ${SANS}`, '#d8c8b8', sstep(FD.T_TITLE + 0.4, FD.T_TITLE + 1.0, t), 'center', '6px');
+  hx.shadowBlur = 0; hx.globalAlpha = 1;
+}
+
+function setup(t) {
+  const tau = simT(t), e = tau - TAU_C, post = e > 0, u = uOf(tau);
+  const SM = shipMat(tau), [sx, sz, sth] = FD.shipPose(tau);
+  shipG.position.set(sx, 0, sz); shipG.rotation.y = sth; shipG.updateMatrixWorld(true);
+  waterUni.uShipInv.value.copy(SM).invert(); waterUni.uT.value = t;
+  for (let s = 0; s < NB; s++) { SH.uD.value[s] = FD.sliceD(s, u); SH.uPsi.value[s] = FD.slicePsi(s, u); }
+  for (const k in CARRY) { CARRY[k].matrix.copy(plateMat(+k, u)); CARRY[k].matrixWorldNeedsUpdate = true; }
+  SH.uCutX.value = tau < TAU_STERN + 0.1 ? -sx : -1e9;
+  const TS = SM.clone().multiply(plateMat(25, u));
+  // 吊灯
+  const ls = lampState(tau);
+  lampG.position.set(LAMP_X, DECK + LAMP_H + ls.dy, LAMP_Z); lampG.rotation.z = ls.rot * 0.9; lampG.rotation.x = ls.rot * 0.5;
+  bulbMat.uniforms.uCol.value.set(0.25 + 2.2 * ls.on, 0.2 + 1.5 * ls.on, 0.15 + 0.75 * ls.on);
+  gUni.uE.value = tau - TAU_LAMP_LAND; gUni.uShipM.value.copy(TS); gUni.uSlide.value = 0;
+  // 桅杆、其他船员、救生艇、吊索、曲轴
+  const mp = mastPose(tau); mastTop.position.set(MAST_X + mp.dx, MAST_CUT + mp.dy, 0); mastTop.rotation.set(0, 0, mp.rz);
+  for (const c of CREWS) crewPose(c, tau);
+  boatG.matrix.copy(boatM(tau)); boatG.matrixWorldNeedsUpdate = true;
+  for (const c of cableLow) { const d = Math.max(0, tau - c.tau); c.g.position.y = CABLE_CUT - 4.9 * d * d; c.g.visible = c.g.position.y > -8; }
+  const ck = crankM(tau); crankG.visible = !!ck; if (ck) { crankG.matrix.copy(ck); crankG.matrixWorldNeedsUpdate = true; }
+  holeMesh.visible = tau > TAU_CRANK; const glow = Math.exp(-Math.max(0, tau - TAU_CRANK) * 1.5);
+  holeMat.uniforms.uCol.value.set(0.01 + 1.6 * glow, 0.008 + 0.6 * glow, 0.008 + 0.15 * glow);
+  // 主角
+  if (!post) pose(tau);
+  for (const pc of PIECES) {
+    const vis = post ? pc.sl > 0 : pc.sl === 0;
+    pc.m.visible = vis; if (!vis) continue;
+    pc.u.uPost.value = post ? 1 : 0; pc.u.uLine.value = 1.4;
+    if (post) {
+      const G = pc.g(e);
+      pc.u.uMp.value.multiplyMatrices(TS, G).multiply(MC[pc.i]);
+      pc.u.uCutN.value.set(0, 1, 0).applyMatrix3(new THREE.Matrix3().setFromMatrix4(TS.clone().multiply(G))).normalize();
+    } else pc.u.uM.value.multiplyMatrices(TS, partM(PARTS[pc.i]));
+  }
+  bUni.uE.value = e;
+  for (const pu of PU) pu.uTau.value = tau;
+  wlMat.opacity = 0.25 * sstep(T_HIT + 1.0, 8.0, t) * (1 - sstep(T_CUT2 - 0.5, T_CUT2, t));   // 1 像素的线远看会挤成一面，切到岸上以后不要
+  drop.position.copy(new THREE.Vector3(hipC.x, DECK + 1, ZM).applyMatrix4(TS));
+}
+function render(t) {
+  t = clamp(t, 0, DUR);
+  GAIN.value = 1 - 0.5 * sstep(T_DARK, FD.T_TITLE + 0.4, t);
+  setup(t);
+  const c = camAt(t), sh = shake(t);
+  camera.position.set(c.p[0] + sh[0], c.p[1] + sh[1], c.p[2] + sh[2]); camera.up.set(0, 1, 0); camera.lookAt(...c.l);
+  camera.fov = c.fov; camera.updateProjectionMatrix();
+  const px = pxOf(c.fov); bUni.uPx.value = px; gUni.uPx.value = px; for (const pu of PU) pu.uPx.value = px;
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  camera.layers.enableAll(); gl.render(scene, camera); ctx.drawImage(gl.domElement, 0, 0);
+  g1x.filter = 'blur(3px)'; g1x.clearRect(0, 0, 480, 270); g1x.drawImage(out, 0, 0, 480, 270);
+  g2x.filter = 'blur(6px)'; g2x.clearRect(0, 0, 240, 135); g2x.drawImage(out, 0, 0, 240, 135);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.13; ctx.drawImage(g1, 0, 0, W, H);
+  ctx.globalAlpha = 0.12; ctx.drawImage(g2, 0, 0, W, H);
+  ctx.globalCompositeOperation = 'screen'; ctx.globalAlpha = 0.03; ctx.drawImage(grains[Math.floor(t * 30) % 4], 0, 0, W, H);
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.4, W / 2, H / 2, H * 1.05);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.55)'); ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  drawHud(t); ctx.drawImage(hud, 0, 0);
+}
+
+// ---------- 预览播放 ----------
+const snd = document.getElementById('snd'), barI = document.querySelector('#bar i');
+let cur = 0, last = performance.now(), playing = false;
+function loop(now) {
+  if (!snd.paused) cur = snd.currentTime; else if (playing) cur = Math.min(cur + (now - last) / 1000, DUR);
+  last = now; render(cur); barI.style.width = (cur / DUR * 100) + '%'; if (snd.ended || cur >= DUR) playing = false;
+  requestAnimationFrame(loop);
+}
+out.addEventListener('click', () => { playing = !playing; if (playing) { if (cur >= DUR) cur = 0; snd.currentTime = cur; snd.play().catch(() => {}); } else snd.pause(); });
+document.addEventListener('keydown', e => { if (e.code === 'Space') out.click(); });
+document.getElementById('bar').addEventListener('click', e => { cur = e.clientX / innerWidth * DUR; snd.currentTime = cur; });
+render(0);
+requestAnimationFrame(loop);
+</script>
+<script src="播放设置.js"></script>
+</body>
+</html>
